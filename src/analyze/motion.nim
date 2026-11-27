@@ -77,10 +77,14 @@ proc createFilterGraph(timeBase: AVRational, pixFmtName: string,
 
   if filterGraph == nil:
     error "Could not allocate filter graph"
+  # The frame-threaded decoder already uses every core on camera footage, so
+  # filter slice threads only add contention and handoff overhead.
+  filterGraph.nb_threads = 1
 
   # Create buffer source with proper arguments
   let bufferArgs = cstring(
-    &"video_size={width}x{height}:pix_fmt={pixFmtName}:time_base={timeBase.num}/{timeBase.den}:pixel_aspect=1/1"
+    &"video_size={width}x{height}:pix_fmt={pixFmtName}:" &
+      &"time_base={timeBase.num}/{timeBase.den}:pixel_aspect=1/1"
   )
 
   var ret = avfilter_graph_create_filter(addr bufferSrc,
@@ -273,7 +277,10 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
     if currentFrame != nil:
       dealloc(currentFrame)
 
-  let filter = &"scale={width}:-1,format=gray,gblur=sigma={blur}"
+  # gblur still runs every pass at sigma 0, so leave it out.
+  let filter =
+    if blur == 0: &"scale={width}:-1,format=gray"
+    else: &"scale={width}:-1,format=gray,gblur=sigma={blur}"
   let crop =
     if x != 0.0 or y != 0.0 or w != 1.0 or h != 1.0:
       # Crop before scaling so the analyzed region gets the full `width` resolution.
@@ -292,9 +299,10 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
       (cx and hmask, cy and vmask, max(cw and hmask, 1), max(ch and vmask, 1))
     else:
       (0.cint, 0.cint, 0.cint, 0.cint)
+  let videoStream = processor.formatCtx.streams[processor.videoIndex]
+  let startPts = processor.formatCtx.startPts(videoStream)
   for filteredFrame in processor.videoPipeline(filter, crop):
-    let frameTime = (filteredFrame.pts * processor.formatCtx.streams[
-        processor.videoIndex].time_base).float64
+    let frameTime = ((filteredFrame.pts - startPts) * videoStream.time_base).float64
     let index = round(frameTime * processor.tb.float64).int64
 
     let pixels = filteredFrame.width.int * filteredFrame.height.int
@@ -334,7 +342,7 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
     prevIndex = index
 
 proc motion*(bar: Bar, container: InputContainer, path: string, tb: AVRational,
-  stream, width, blur: int32, rect: Unorm24x4): seq[Unorm16] =
+    stream, width, blur: int32, rect: Unorm24x4): seq[Unorm16] =
   let cacheArgs = &"{stream},{width},{blur},{rect}"
   if not noCache:
     let cacheData = readCache[Unorm16](path, tb, "motion", cacheArgs)

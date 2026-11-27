@@ -1,7 +1,6 @@
 import std/strformat
-import log
-import ffmpeg
-import util/rational
+import ./[ffmpeg, log]
+import ./util/rational
 
 type AudioResampler* = object
   layout: AVChannelLayout
@@ -16,6 +15,20 @@ type AudioResampler* = object
   rate: cint
   isPassthrough: bool
 
+proc `=destroy`*(resampler: AudioResampler) =
+  # A custom destroy hook skips field destruction, so release fields here.
+  if resampler.graph != nil:
+    var graph = resampler.graph
+    avfilter_graph_free(addr graph)
+  `=destroy`(resampler.layout)
+  `=destroy`(resampler.templateLayout)
+
+proc `=wasMoved`*(resampler: var AudioResampler) =
+  # A nil graph and zeroed layouts own nothing.
+  zeroMem(addr resampler, sizeof(AudioResampler))
+
+proc `=copy`*(dest: var AudioResampler, src: AudioResampler) {.error.}
+proc `=dup`*(src: AudioResampler): AudioResampler {.error.}
 
 func getFormatName(format: cint): string =
   let name = av_get_sample_fmt_name(format)
@@ -31,15 +44,6 @@ proc newAudioResampler*(format: AVSampleFormat, layout: ref AVChannelLayout, rat
   result.format = format.cint
   result.rate = rate
   result.isPassthrough = false
-
-proc `=destroy`*(resampler: var AudioResampler) =
-  # A custom destroy hook skips field destruction, so release fields here.
-  if resampler.graph != nil:
-    avfilter_graph_free(addr resampler.graph)
-  `=destroy`(resampler.layout)
-  `=destroy`(resampler.templateLayout)
-
-proc `=copy`*(dest: var AudioResampler, src: AudioResampler) {.error.}
 
 proc collect(resampler: var AudioResampler, into: var seq[ptr AVFrame]) =
   while true:
@@ -123,7 +127,8 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
     let extraArgs =
       if frame.pts != AV_NOPTS_VALUE: ":time_base=" & $frame.time_base
       else: ""
-    let abufferArgs = &"sample_rate={frame.sample_rate}:sample_fmt={inputFormatName}:channel_layout={frame.ch_layout}{extraArgs}"
+    let abufferArgs = &"sample_rate={frame.sample_rate}:sample_fmt={inputFormatName}:" &
+      &"channel_layout={frame.ch_layout}{extraArgs}"
 
     var ret = avfilter_graph_create_filter(addr resampler.abuffer, abuffer, nil,
         abufferArgs.cstring, nil, resampler.graph)
@@ -131,7 +136,8 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
       error "Could not create abuffer"
 
     let outputFormatName = getFormatName(resampler.format)
-    let aformatArgs = &"sample_rates={resampler.rate}:sample_fmts={outputFormatName}:channel_layouts={resampler.layout}"
+    let aformatArgs = &"sample_rates={resampler.rate}:sample_fmts={outputFormatName}:" &
+      &"channel_layouts={resampler.layout}"
 
     var aformatCtx: ptr AVFilterContext = nil
     ret = avfilter_graph_create_filter(addr aformatCtx, aformat, nil,

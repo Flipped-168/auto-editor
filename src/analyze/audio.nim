@@ -1,9 +1,7 @@
 import std/[math, options, strformat]
-
 import ../[av, cache, ffmpeg, log, resampler]
-import ../lib/audioutil
+import ../lib/[audioutil, dnorm16]
 import ../util/[bar, rational]
-import ../lib/dnorm16
 
 when defined(arm64) or defined(aarch64):
   type Vec16x8 {.importc: "int16x8_t", header: "<arm_neon.h>".} = object
@@ -115,7 +113,7 @@ proc newAudioIterator(sampleRate: cint, channelLayout: ptr AVChannelLayout,
   # @ 48kHz read 1602 samples into a 1601-sample buffer).
   result.maxBufferSize = int(ceil(result.exactSize))
   let ret = av_samples_alloc(addr result.readBuffer, nil, result.channelCount,
-                             result.maxBufferSize.cint, result.targetFormat, 0)
+      result.maxBufferSize.cint, result.targetFormat, 0)
   if ret < 0:
     error "Could not allocate read buffer"
 
@@ -264,10 +262,7 @@ proc readChannelPeaks(iter: AudioIterator,
       if v < minV: minV = v
       if v > maxV: maxV = v
       i += iter.channelCount
-    result[outputIndex] = (
-      float32(minV) / 32768.0'f32,
-      float32(maxV) / 32768.0'f32,
-    )
+    result[outputIndex] = (float32(minV) / 32768.0'f32, float32(maxV) / 32768.0'f32)
 
 proc flushResampler(iter: AudioIterator) =
   # Flush the resampler by passing nil frame
@@ -275,7 +270,7 @@ proc flushResampler(iter: AudioIterator) =
 
   for flushedFrame in flushedFrames:
     let ret = av_audio_fifo_write(iter.fifo, cast[pointer](addr flushedFrame.data[0]),
-                                flushedFrame.nb_samples)
+        flushedFrame.nb_samples)
     if ret < flushedFrame.nb_samples:
       error "Could not write flushed data to FIFO"
     av_frame_free(addr flushedFrame)
@@ -443,10 +438,10 @@ proc streamPeaks*(input: string, stream, samplesPerBucket: int,
   let bar = initBar(BarType.none) # for the cancel flag
   for (bucketStart, peaks) in processor.channelPeaks(container, audioStream, channels):
     bar.tick(0)
-    if bucketStart + samplesPerBucket <= startSample: continue
-    if bucketStart >= endSample: break
-    for c in 0 ..< min(n, peaks.len):
-      if result[c].firstSample < 0: result[c].firstSample = bucketStart
-      result[c].peaks.add peaks[c]
+    if bucketStart + samplesPerBucket > startSample:
+      if bucketStart >= endSample: break
+      for c in 0 ..< min(n, peaks.len):
+        if result[c].firstSample < 0: result[c].firstSample = bucketStart
+        result[c].peaks.add peaks[c]
   for w in result.mitems:
     if w.firstSample < 0: w.firstSample = startSample

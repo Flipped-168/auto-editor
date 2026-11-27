@@ -1,6 +1,5 @@
 import std/algorithm
 from std/math import round
-
 import ../[av, ffmpeg, log, timeline]
 import ../util/rational
 
@@ -45,11 +44,11 @@ func smartRenderPlan*(clips: openArray[Clip], keyframes: openArray[int64],
       let finalGopNeedsHold = i + 1 == keyframes.len and clipSrcEnd > sourceEnd
       if gopEnd > clipSrcEnd or gopEnd <= keyframe or finalGopNeedsHold:
         inc i
-        continue
-      result.addSpan(ssEncode, cursor, keyframe, clip.start + cursor - clip.offset)
-      result.addSpan(ssCopy, keyframe, gopEnd, clip.start + keyframe - clip.offset)
-      cursor = gopEnd
-      inc i
+      else:
+        result.addSpan(ssEncode, cursor, keyframe, clip.start + cursor - clip.offset)
+        result.addSpan(ssCopy, keyframe, gopEnd, clip.start + keyframe - clip.offset)
+        cursor = gopEnd
+        inc i
     result.addSpan(ssEncode, cursor, clipSrcEnd, clip.start + cursor - clip.offset)
 
 func smartPlanStats*(spans: openArray[SmartSpan]): SmartPlanStats =
@@ -94,9 +93,9 @@ proc applyPartialEncoderArgs*(encoder: ptr AVCodecContext, video: VideoSettings)
   if video.bitrate >= 0:
     encoder.bit_rate = video.bitrate
   if video.crf >= 0:
-    discard av_opt_set_int(encoder.priv_data, "crf", video.crf.cint, 0)
+    encoder.priv_data.setOpt("crf", video.crf)
   if video.preset != "":
-    discard av_opt_set(encoder.priv_data, "preset", cstring(video.preset), 0)
+    encoder.priv_data.setOpt("preset", video.preset)
   if video.gop >= 1:
     encoder.gop_size = video.gop.cint
 
@@ -153,13 +152,13 @@ proc annexBToLengthPrefixed*(data: ptr uint8, size: int): seq[uint8] =
     let codeLen = startCodeLen(bytes, size, pos)
     if codeLen == 0:
       inc pos
-      continue
-    let nalStart = pos + codeLen
-    var next = nalStart
-    while next < size and startCodeLen(bytes, size, next) == 0:
-      inc next
-    result.appendNal(bytes, nalStart, next)
-    pos = next
+    else:
+      let nalStart = pos + codeLen
+      var next = nalStart
+      while next < size and startCodeLen(bytes, size, next) == 0:
+        inc next
+      result.appendNal(bytes, nalStart, next)
+      pos = next
 
 proc normalizeLengthPrefixed*(packet: ptr AVPacket,
     parameterSets: openArray[uint8], label: string, annexB: bool) =
@@ -188,10 +187,10 @@ proc normalizeLengthPrefixed*(packet: ptr AVPacket,
   if av_new_packet(packet, total.cint) < 0:
     error "Could not allocate normalized " & label & " packet"
   if parameterSets.len > 0:
-    copyMem(packet.data, unsafeAddr parameterSets[0], parameterSets.len)
+    copyMem(packet.data, addr parameterSets[0], parameterSets.len)
   if payload.len > 0:
     copyMem(cast[pointer](cast[int](packet.data) + parameterSets.len),
-      unsafeAddr payload[0], payload.len)
+      addr payload[0], payload.len)
   packet.pts = pts
   packet.dts = dts
   packet.duration = duration

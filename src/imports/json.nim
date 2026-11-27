@@ -1,7 +1,7 @@
 import std/[json, strformat]
-
-import ../[action, av, ffmpeg, media, log, timeline]
-import ../util/[color, lang, rational]
+import ../[action, av, ffmpeg, log, media, timeline]
+import ../lib/lang
+import ../util/[color, fun, rational]
 
 proc parseActionOrErr(val: string): Action {.raises: [AutoEditorError].} =
   try: parseAction(val)
@@ -51,7 +51,7 @@ proc parseClip(node: JsonNode, interner: var StringInterner,
 
   result.effects = index.intern(effects, group)
 
-func clampEase(v: float): float32 =
+func clampEase(v: float): float32 {.inline.} =
   if v != v: defaultEase else: float32(clamp(v, 0.0, 100.0))
 
 proc parseTransition(node: JsonNode): Transition {.raises: [AutoEditorError].} =
@@ -90,7 +90,7 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
     error "Invalid timebase json value"
 
   let srVal = jsonNode{"samplerate"}.getInt(0)
-  if srVal > high(cint) or srVal < 100:
+  if srVal < minSampleRate or srVal > maxSampleRate:
     error "Invalid samplerate json value"
   result.sr = srVal.cint
 
@@ -180,6 +180,27 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
           error "Invalid caption dur json value"
         track.cues.add cue
       result.c.add track
+
+  let markersNode = jsonNode{"markers"}
+  if markersNode != nil:
+    if markersNode.kind != JArray: error "'markers' must be an array"
+    var unknownColors = 0
+    for m in markersNode:
+      if m.kind != JObject: error "'markers' entries must be objects"
+      var marker = Marker(start: m{"start"}.getBiggestInt(-1),
+        dur: m{"dur"}.getBiggestInt(0), name: m{"name"}.getStr(""),
+        note: m{"note"}.getStr(""))
+      if marker.start < 0:
+        error "Invalid marker start json value"
+      if marker.dur < 0:
+        error "Invalid marker dur json value"
+      # One odd color shouldn't fail a whole file; it gets the default.
+      let colorNode = m{"color"}
+      if colorNode != nil and not toMarkerColor(colorNode.getStr(""), marker.color):
+        inc unknownColors
+      result.markers.add marker
+    if unknownColors > 0:
+      warning &"{unknownColors} marker(s) with an unknown color made {mcBlue}"
 
   let langsNode = jsonNode{"langs"}
   if langsNode != nil and langsNode.kind == JArray:

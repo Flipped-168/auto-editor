@@ -1,7 +1,7 @@
 import std/[json, sequtils]
-
 import ../[action, ffmpeg, log, timeline]
-import ../util/[color, lang]
+import ../lib/lang
+import ../util/color
 
 func effectGroupToJson(actions: Actions): JsonNode {.raises: [].} =
   if actions.isCut: return %["cut"]
@@ -37,6 +37,12 @@ func captionsToJson(tracks: seq[CaptionTrack]): JsonNode {.raises: [].} =
       cues.add %*{"start": cue.start, "dur": cue.dur, "text": cue.text}
     result.add %*{"lang": $track.lang, "cues": cues}
 
+func markersToJson(markers: seq[Marker]): JsonNode {.raises: [].} =
+  result = newJArray()
+  for m in markers:
+    result.add %*{"start": m.start, "dur": m.dur, "name": m.name,
+      "color": $m.color, "note": m.note}
+
 func transitionsToJson(tracks: seq[seq[Transition]]): JsonNode {.raises: [].} =
   result = newJArray()
   for track in tracks:
@@ -57,7 +63,7 @@ func transitionsToJson(tracks: seq[seq[Transition]]): JsonNode {.raises: [].} =
     result.add arr
 
 func `%`(self: v1): JsonNode {.raises: [].} =
-  var jsonChunks = self.chunks.mapIt(%[%it[0], %it[1], %it[2]])
+  let jsonChunks = self.chunks.mapIt(%[%it[0], %it[1], %it[2]])
   return %* {
     "version": "1",
     "source": self.source,
@@ -91,6 +97,8 @@ func `%`*(self: v3): JsonNode {.raises: [].} =
     "a": tracksToJson(self.a, self.effects),
     "sidecar": tracksToJson(self.s, self.effects),
   }
+  if self.markers.len > 0:
+    result["markers"] = markersToJson(self.markers)
   if self.vt.len > 0 or self.at.len > 0:
     result["transitions"] = %*{
       "v": transitionsToJson(self.vt),
@@ -119,9 +127,9 @@ proc exportJsonTl*(tlV3: v3, `export`: ExportKind, output: string) =
       error "No chunks available for export"
 
     var source: string = ""
-    if tlV3.v.len > 0 and tlV3.v[0].len > 0:
+    if tlV3.hasBaseVideo:
       source = tlV3.v[0][0].src[]
-    elif tlV3.a.len > 0 and tlV3.a[0].len > 0:
+    elif tlV3.hasBaseAudio:
       source = tlV3.a[0][0].src[]
 
     let clips2 = tlV3.clips2
@@ -136,4 +144,5 @@ proc exportJsonTl*(tlV3: v3, `export`: ExportKind, output: string) =
   if output == "-":
     echo pretty(tlJson)
   else:
-    writeFile(output, pretty(tlJson))
+    try: writeFile(output, pretty(tlJson))
+    except IOError: error "Cannot write to: " & output

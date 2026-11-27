@@ -1,5 +1,6 @@
-import std/[os, json, strformat, strutils, typedthreads]
+import std/[json, os, strformat, strutils, typedthreads]
 import ./[av, ffmpeg, log]
+import ./lib/[lang, srttime]
 
 type
   WhisperCtx = pointer
@@ -148,6 +149,9 @@ void ae_parakeet_free(void *ctx) {
     maxLen: cint, onSegment: WhisperSegmentCb, user: pointer):
     cint {.importc, nodecl, cdecl.}
   proc ae_whisper_free(ctx: WhisperCtx) {.importc, nodecl, cdecl.}
+  proc whisper_lang_max_id(): cint {.importc, nodecl, cdecl.}
+  proc whisper_lang_str(id: cint): cstring {.importc, nodecl, cdecl.}
+  proc whisper_lang_str_full(id: cint): cstring {.importc, nodecl, cdecl.}
   proc ae_parakeet_init(modelPath: cstring, useGpu,
       verbose: cint): WhisperCtx {.importc, nodecl, cdecl.}
   proc ae_parakeet_run(ctx: WhisperCtx, samples: ptr float32, nSamples: cint,
@@ -160,6 +164,9 @@ else:
     language: cstring, translate: cint, nThreads: cint, initialPrompt: cstring,
     maxLen: cint, onSegment: WhisperSegmentCb, user: pointer): cint = -1
   proc ae_whisper_free(ctx: WhisperCtx) = discard
+  proc whisper_lang_max_id(): cint = -1
+  proc whisper_lang_str(id: cint): cstring = nil
+  proc whisper_lang_str_full(id: cint): cstring = nil
   proc ae_parakeet_init(modelPath: cstring, useGpu, verbose: cint): WhisperCtx = nil
   proc ae_parakeet_run(ctx: WhisperCtx, samples: ptr float32, nSamples: cint,
     nThreads, splitWords: cint, onSegment: WhisperSegmentCb,
@@ -169,6 +176,22 @@ else:
 # Whisper and parakeet GGUFs share the same ggml magic, and a failed
 # whisper_init on a parakeet file leaks Metal buffers, so probing is not an
 # option — go by the conventional model file name (ggml-parakeet-*).
+proc whisperLanguage*(language: string): string =
+  ## `language` as whisper names it: "auto", an ISO 639-1 code like "fr", or
+  ## an English name like "french". ISO 639-2 codes and tags like "fr-CA"
+  ## become the ISO 639-1 code.
+  # whisper ignores a language it doesn't know and detects one instead.
+  let lang = language.toLowerAscii
+  if lang == "auto": return lang
+  var known: seq[string]
+  for id in 0.cint .. whisper_lang_max_id():
+    known.add $whisper_lang_str(id)
+    known.add $whisper_lang_str_full(id)
+  if lang in known: return lang
+  for two in toLang(lang).iso639_1Codes:
+    if two in known: return two
+  error &"Unknown language: {language}"
+
 func isParakeetModel*(model: string): bool =
   "parakeet" in model.extractFilename.toLowerAscii
 
@@ -185,11 +208,11 @@ else:
   proc ae_speech_free(ctx: WhisperCtx) = discard
 
 const
-  Rate = 16000            # whisper's sample rate; the graph resamples to it
-  WinSize = 480           # 30ms analysis window, matching auto-editor's chunking
+  Rate = 16000 # whisper's sample rate; the graph resamples to it
+  WinSize = 480 # 30ms analysis window, matching auto-editor's chunking
   SilenceGap = Rate div 2 # 0.5s of trailing silence ends an utterance
   PrerollMax = Rate div 5 # keep 0.2s of pre-speech audio so onsets aren't clipped
-  MinSpeech = Rate div 5  # ignore <0.2s blips (clicks, coughs)
+  MinSpeech = Rate div 5 # ignore <0.2s blips (clicks, coughs)
 
 type OutCtx = object
   f: File
@@ -197,9 +220,6 @@ type OutCtx = object
   splitWords: bool
   index: int
   segStartMs: int64
-
-func srtTime(ms: int64): string =
-  &"{ms div 3600000:02}:{(ms div 60000) mod 60:02}:{(ms div 1000) mod 60:02},{ms mod 1000:03}"
 
 # Called by whisper_stream.c per text segment, on this (main) thread, so Nim GC
 # and File writes are safe.
@@ -285,6 +305,7 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
   ## been read, for a progress display.
   let useApple = model == "apple"
   let useParakeet = not useApple and isParakeetModel(model)
+  var language = language
   var wctx: WhisperCtx
   if useApple:
     when defined(appleSpeech):
@@ -306,6 +327,7 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
       else:
         error "This build of auto-editor has no whisper support"
   else:
+    language = whisperLanguage(language)
     wctx = ae_whisper_init(model.cstring, 1, (if debug: 1.cint else: 0.cint))
     if wctx == nil:
       when defined(whisper):
@@ -338,7 +360,8 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     discard av_channel_layout_copy(addr inLayout, layout)
     let fmtName = av_get_sample_fmt_name(fmt)
     let tb = audioStream.time_base
-    let bufferArgs = &"sample_rate={rate}:sample_fmt={fmtName}:channel_layout={layout[]}:time_base={tb.num}/{tb.den}"
+    let bufferArgs = &"sample_rate={rate}:sample_fmt={fmtName}:channel_layout={layout[]}:" &
+      &"time_base={tb.num}/{tb.den}"
 
     graph = avfilter_graph_alloc()
     if graph == nil: error "out of memory"
@@ -471,16 +494,16 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     let ret = readPacket(pkt)
     if ret == AVERROR_EAGAIN:
       sleep(5)
-      continue
-    if ret < 0:
-      if ret != AVERROR_EOF:
-        warning &"Stopped reading audio: {av_err2str(ret)}"
-      break
-    if pkt.stream_index == audioStream.index and avcodec_send_packet(dec, pkt) >= 0:
-      while avcodec_receive_frame(dec, frame) >= 0:
-        feed(frame)
-        av_frame_unref(frame)
-    av_packet_unref(pkt)
+    else:
+      if ret < 0:
+        if ret != AVERROR_EOF:
+          warning &"Stopped reading audio: {av_err2str(ret)}"
+        break
+      if pkt.stream_index == audioStream.index and avcodec_send_packet(dec, pkt) >= 0:
+        while avcodec_receive_frame(dec, frame) >= 0:
+          feed(frame)
+          av_frame_unref(frame)
+      av_packet_unref(pkt)
 
   # Flush the decoder first: delay codecs (AAC/MP3) still hold the last frames,
   # which carry the end of the final utterance.
@@ -507,7 +530,7 @@ proc transcribeFile*(input, model, language: string, threads: int,
   ## Write `input`'s first audio stream to `output` as an .srt with a cue per
   ## word: `whisper --format srt --split-words`. `model` is a whisper or
   ## parakeet file, or "apple"; parakeet ignores `language`.
-  var container = (try: av.open(input) except IOError: error "Could not open " &
+  let container = (try: av.open(input) except IOError: error "Could not open " &
     input.extractFilename)
   defer: container.close()
   if container.audio.len == 0: error "No audio stream found"

@@ -1,9 +1,9 @@
-import std/[base64, os, strutils, strformat]
+import std/[base64, os, strformat, strutils]
 from std/uri import decodeUrl
-from std/math import gcd, `mod`, round, trunc, pow
-
+from std/math import ceil, gcd, `mod`, round, trunc, pow
 import ../log
-import ../lib/dnorm16
+import ../lib/[dnorm16, timeunit]
+import ./timecode
 
 func b64urlDecode*(s: string): seq[byte] =
   var padded = s.replace('-', '+').replace('_', '/')
@@ -37,37 +37,36 @@ func wrapText*(text: string, width, indent: int): string =
   for line in text.split("\n"):
     if line.len == 0:
       outLines.add("")
-      continue
+    else:
+      # Detect leading whitespace
+      var leadingSpaces = 0
+      for c in line:
+        if c == ' ':
+          leadingSpaces += 1
+        else:
+          break
+      let lineIndent = " ".repeat(leadingSpaces)
+      let content = line[leadingSpaces .. ^1]
 
-    # Detect leading whitespace
-    var leadingSpaces = 0
-    for c in line:
-      if c == ' ':
-        leadingSpaces += 1
-      else:
-        break
-    let lineIndent = " ".repeat(leadingSpaces)
-    let content = line[leadingSpaces .. ^1]
-
-    var currentLine = ""
-    for word in content.splitWhitespace():
-      if currentLine.len == 0:
-        currentLine = word
-      elif leadingSpaces + visibleLen(currentLine) + 1 + visibleLen(word) <= width:
-        currentLine &= " " & word
-      else:
+      var currentLine = ""
+      for word in content.splitWhitespace():
+        if currentLine.len == 0:
+          currentLine = word
+        elif leadingSpaces + visibleLen(currentLine) + 1 + visibleLen(word) <= width:
+          currentLine &= " " & word
+        else:
+          if isFirst:
+            outLines.add(lineIndent & currentLine)
+            isFirst = false
+          else:
+            outLines.add(indentStr & lineIndent & currentLine)
+          currentLine = word
+      if currentLine.len > 0:
         if isFirst:
           outLines.add(lineIndent & currentLine)
           isFirst = false
         else:
           outLines.add(indentStr & lineIndent & currentLine)
-        currentLine = word
-    if currentLine.len > 0:
-      if isFirst:
-        outLines.add(lineIndent & currentLine)
-        isFirst = false
-      else:
-        outLines.add(indentStr & lineIndent & currentLine)
 
   result = outLines.join("\n")
 
@@ -103,6 +102,38 @@ func toTimecode*(secs: float, fmt: Code): string =
     &"{sign}{h:d}:{m:02d}:{s:05.2f}"
   of display:
     &"{sign}{h:d}:{m:02d}:{s.round.int:02d}"
+
+when defined(posix):
+  from std/posix import Stat, stat, S_ISREG, S_ISDIR, S_ISFIFO, S_ISSOCK
+
+proc isDevicePath*(path: string): bool {.raises: [].} =
+  ## Whether `path` names something other than a file to create or replace:
+  ## a device (/dev/null), a pipe (/dev/stdout, `>(cmd)`), or a socket. Its
+  ## name is fixed, so nothing may add an extension or derive siblings from it.
+  when defined(windows):
+    let (_, name, _) = splitFile(path)
+    path.startsWith(r"\\.\") or name.toUpperAscii in ["NUL", "CON", "PRN",
+      "AUX", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"]
+  elif defined(posix) and not defined(emscripten):
+    # An alias of an open descriptor (/dev/stdout redirected to a file)
+    # stats as whatever it points at.
+    if path in ["/dev/stdout", "/dev/stderr"] or path.startsWith("/dev/fd/") or
+        path.startsWith("/proc/") and "/fd/" in path:
+      return true
+    var st: Stat
+    stat(path.cstring, st) == 0 and not S_ISREG(st.st_mode) and
+      not S_ISDIR(st.st_mode)
+  else:
+    false
+
+proc isPipePath*(path: string): bool {.raises: [].} =
+  ## Whether writing `path` can't seek back, as a muxer finishing its header
+  ## would.
+  when defined(posix) and not defined(emscripten):
+    var st: Stat
+    stat(path.cstring, st) == 0 and (S_ISFIFO(st.st_mode) or S_ISSOCK(st.st_mode))
+  else:
+    false
 
 func agSplitFile*(path: string): tuple[dir, name, ext: string] =
   ## Platform-independent splitFile. Treats both '/' and '\' as path separators
@@ -218,6 +249,10 @@ func aspectRatio*(width, height: int, sarNum = 1, sarDen = 1): tuple[w, h: int] 
         bestDrift = drift
         result = (a, b)
 
+const
+  minSampleRate* = 100
+  maxSampleRate* = 768_000 ## the highest PCM rate in use
+
 proc splitNumStr*(val: string): (float64, string) =
   var index = 0
   for char in val:
@@ -252,41 +287,111 @@ proc parseBitrate*(input: string): int =
     return -1
 
   let (val, unit) = splitNumStr(input)
-  if unit.toLowerAscii() == "k":
-    return int(val * 1000)
-  if unit == "M":
-    return int(val * 1_000_000)
-  if unit == "G":
-    return int(val * 1_000_000_000)
-  if unit == "":
-    return int(val)
+  let scale =
+    if unit.toLowerAscii() == "k": 1000.0
+    elif unit == "M": 1_000_000.0
+    elif unit == "G": 1_000_000_000.0
+    elif unit == "": 1.0
+    else: error &"Unknown bitrate: {input}"
+  let bits = val * scale
+  # float -> int is unchecked: out of range or NaN, it's garbage. `not (a and
+  # b)` so NaN fails too. A negative one would read as "auto".
+  if not (bits >= 0 and bits < high(int).float64):
+    error &"Bitrate out of range: {input}"
+  int(bits)
 
-  error &"Unknown bitrate: {input}"
+# Times stay well inside int64 so arithmetic on them can't overflow; "end"
+# is the largest.
+const timeSpan = float64(1'i64 shl 62)
+const endFrames = 0x3FFFFFFFFFFFFFFF'i64
 
-proc parseTimeSimple*(val: string): PackedInt =
-  const tb = 1000.0
+proc parseTimeSimple*(val: string): TimeSpec =
   let (num, unit) = splitNumStr(val)
-  if unit in ["s", "sec", "secs", "second", "seconds"]:
-    return pack(true, round(num * tb).int64)
-  if unit in ["min", "mins", "minute", "minutes"]:
-    return pack(true, round(num * tb * 60).int64)
-  if unit == "hour":
-    return pack(true, round(num * tb * 3600).int64)
-  if unit != "":
+  # float -> int is unchecked: out of range or NaN, it's garbage. `not (a and
+  # b)` so NaN fails too.
+  template checked(x: float64): int64 =
+    let f = x
+    if not (f > -timeSpan and f < timeSpan):
+      error &"'{val}': Time is out of range"
+    f.int64
+  var tu: TimeUnit
+  if not parseTimeUnit(unit, tu):
     error &"'{val}': Time format got unknown unit: `{unit}`"
+  if tu != tuFrames:
+    return millis(checked(round(num * 1000 * tu.seconds)))
 
   if num != trunc(num):
-    error &"'{val}': Time format expects an integer"
-  return pack(false, num.int64)
+    if unit == "":
+      error &"'{val}': A time without a unit is a frame count, so it must be " &
+        &"whole. For seconds, write '{val}s'"
+    error &"'{val}': A frame count must be whole"
+  return frames(checked(num))
 
-proc parseTime*(val: string): PackedInt =
+proc parseClock(val: string): TimeSpec =
+  ## `HH:MM:SS:FF` timecode (`;FF` for drop frame), or `MM:SS` and
+  ## `HH:MM:SS` clock time with optional decimal seconds. MM:SS:FF isn't
+  ## taken: it reads the same as HH:MM:SS.
+  let neg = val.startsWith("-")
+  let body = (if neg: val[1 .. ^1] else: val)
+  var seps = 0
+  for c in body:
+    if c in {':', ';'}: inc seps
+  if seps == 3:
+    let semi = body.find(';')
+    if '.' in body or ',' in body or semi >= 0 and semi < body.rfind(':'):
+      error &"'{val}': Timecode is HH:MM:SS:FF, or HH:MM:SS;FF for drop frame"
+    var tc: Timecode
+    if not parseTimecode(body, tc):
+      error &"'{val}': Timecode is HH:MM:SS:FF, or HH:MM:SS;FF for drop frame"
+    if tc.m >= 60 or tc.s >= 60:
+      error &"'{val}': Timecode minutes and seconds must be under 60"
+    return TimeSpec(kind: tkTimecode, tc: tc, neg: neg)
+  if seps notin 1..2 or ';' in body:
+    error &"'{val}': Write a time as MM:SS or HH:MM:SS, or timecode as HH:MM:SS:FF"
+  let parts = body.split(':')
+  var total = 0.0
+  for i, part in parts:
+    var dots = 0
+    for c in part:
+      if c == '.': inc dots
+      elif c notin Digits: dots = 2
+    if part.len == 0 or dots > 1 or dots == 1 and i < parts.high:
+      error &"'{val}': Write a time as MM:SS or HH:MM:SS, or timecode as HH:MM:SS:FF"
+    let x = (try: parseFloat(part) except ValueError: 0.0)
+    if i > 0 and x >= 60:
+      error &"'{val}': Minutes and seconds must be under 60"
+    total = total * 60 + x
+  let ms = round(total * 1000)
+  if not (ms < timeSpan):
+    error &"'{val}': Time is out of range"
+  millis(if neg: -ms.int64 else: ms.int64)
+
+proc parseTime*(val: string): TimeSpec =
   if val == "start":
-    return pack(false, 0)
+    return frames(0)
   if val == "end":
-    return pack(false, 0x3FFFFFFFFFFFFFFF)
+    return frames(endFrames)
+  if ':' in val or ';' in val:
+    return parseClock(val)
   return parseTimeSimple(val)
 
-func toTb*(val: PackedInt, tb: float64): int =
-  if val.getFlag:
-    return round(val.getNumber.float64 / 1000.0 * tb).int
-  return int(val.getNumber)
+proc toTb*(val: TimeSpec, tb: float64): int =
+  case val.kind
+  of tkFrames:
+    int(val.n)
+  of tkMillis:
+    # A time that far out is past "end" anyway; it saturates.
+    let f = round(val.n.float64 / 1000.0 * tb)
+    if not (f > low(int).float64 and f < high(int).float64):
+      return (if f < 0: low(int) else: high(int))
+    f.int
+  of tkTimecode:
+    # Timecode counts whole frames a second: 30 for 29.97.
+    let base = max(1'i64, int64(ceil(tb - 1e-9)))
+    if val.tc.f >= base:
+      error &"Timecode frame {val.tc.f} is past the timeline's {base} frames a second"
+    let ntsc = base mod 30 == 0 and abs(tb - base.float64) > 1e-6
+    if val.tc.drop and not ntsc:
+      error "Drop-frame timecode (with ';') needs a 29.97 or 59.94 fps timeline"
+    let n = val.tc.toFrames(base, val.tc.drop)
+    int(if val.neg: -n else: n)

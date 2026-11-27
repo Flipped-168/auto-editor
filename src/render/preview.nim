@@ -3,7 +3,6 @@
 ## with nothing encoded.
 
 import std/[atomics, math, sequtils]
-
 import ../[action, av, conductor, ffmpeg, log, timeline]
 import ../util/[bar, rational]
 import ./[audio, format, video]
@@ -33,7 +32,7 @@ proc openPreview*(args: sink mainArgs, startSeconds, scale: float64,
   ## `scale` of the timeline's frame size. Audio comes stereo at the
   ## timeline's rate, without normalization (which measures the whole
   ## timeline first). Owns `args` (its actions are freed on `close`).
-  var r = PreviewRender(args: args)
+  let r = PreviewRender(args: args)
   # ffv1 never encodes; it only settles the pixel format.
   let video = VideoSettings(codec: "ffv1", scale: scale)
   let built = buildTimeline(r.args, AudioSettings(layout: "stereo"), r.interner,
@@ -47,7 +46,7 @@ proc openPreview*(args: sink mainArgs, startSeconds, scale: float64,
   r.tb = tb
   r.sampleRate = r.renderTl.sr.int
   let start = clamp(int64(round(startSeconds * tb.float64)), 0, max(r.renderTl.len - 1, 0))
-  if r.renderTl.v.len > 0 and r.renderTl.v[0].len > 0:
+  if r.renderTl.hasBaseVideo:
     # Frames come unturned; the export carries the template's display matrix.
     if r.renderTl.templateFile != nil:
       let vids = r.cache.getContainer(r.renderTl.templateFile).video

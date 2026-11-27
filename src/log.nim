@@ -1,10 +1,10 @@
 import std/[envvars, options, os, strformat, tables, times]
+import ./[action, cli, editexpr, ffmpeg]
+import ./lib/transitions
+import ./util/[color, rational, term, timecode]
 when not defined(emscripten):
   import std/strutils
-
-import ./[action, cli, editexpr, ffmpeg, transitions]
 export editexpr, transitions
-import ./util/[color, rational, term]
 
 type
   AutoEditorError* = object of CatchableError
@@ -23,7 +23,17 @@ type
     name*: string
     version*: uint8
 
-  PackedInt* = distinct int64
+  TimeKind* = enum
+    tkFrames ## whole frames at the timeline's rate
+    tkMillis ## milliseconds
+    tkTimecode ## SMPTE timecode, counted at the timeline's rate
+  TimeSpec* = object
+    ## A time as written, made into frames once the timeline's rate is known.
+    case kind*: TimeKind
+    of tkFrames, tkMillis: n*: int64
+    of tkTimecode:
+      tc*: Timecode
+      neg*: bool
 
 func `$`*(kind: ExportKind): string {.raises: [].} =
   case kind
@@ -42,20 +52,19 @@ func `$`*(kind: ExportKind): string {.raises: [].} =
   of exPremiereOtio: "premiere-otio"
   of exEdl: "edl"
 
-func pack*(flag: bool, number: int64): PackedInt {.raises: [].} =
-  let maskedNumber = number and 0x7FFFFFFFFFFFFFFF'i64
-  let flagBit = if flag: 0x8000000000000000'i64 else: 0'i64
-  PackedInt(flagBit or maskedNumber)
+func frames*(n: int64): TimeSpec {.raises: [].} =
+  TimeSpec(kind: tkFrames, n: n)
 
-func getFlag*(packed: PackedInt): bool {.raises: [].} =
-  int64(packed) < 0
+func millis*(n: int64): TimeSpec {.raises: [].} =
+  TimeSpec(kind: tkMillis, n: n)
 
-func getNumber*(packed: PackedInt): int64 {.raises: [].} =
-  let raw = int64(packed) and 0x7FFFFFFFFFFFFFFF'i64
-  if (raw and 0x4000000000000000'i64) != 0:
-    raw or 0x8000000000000000'i64
-  else:
-    raw
+func sign*(t: TimeSpec): int {.raises: [].} =
+  case t.kind
+  of tkFrames, tkMillis: cmp(t.n, 0'i64)
+  of tkTimecode:
+    if t.tc.h == 0 and t.tc.m == 0 and t.tc.s == 0 and t.tc.f == 0: 0
+    elif t.neg: -1
+    else: 1
 
 type
   NormKind* = enum
@@ -65,12 +74,12 @@ type
     of nkNull:
       discard
     of nkEbu:
-      i*: float32    # -70.0 to 5.0, default -24.0
-      lra*: float32  # 1.0 to 50.0, default 7.0
-      tp*: float32   # -9.0 to 0.0, default -2.0
+      i*: float32 # -70.0 to 5.0, default -24.0
+      lra*: float32 # 1.0 to 50.0, default 7.0
+      tp*: float32 # -9.0 to 0.0, default -2.0
       gain*: float32 # -99.0 to 99.0, default 0.0
     of nkPeak:
-      t*: float32    # -99.0 to 0.0, default -8.0
+      t*: float32 # -99.0 to 0.0, default -8.0
 
 func `==`*(a, b: Norm): bool {.raises: [].} =
   if a.kind != b.kind: return false
@@ -139,14 +148,53 @@ type AudioSettings* = object
 
 type VideoHook* = proc (frame: ptr AVFrame, data: pointer): ptr AVFrame {.nimcall, gcsafe.}
 
+type
+  MarkerColor* = enum
+    ## Names every editor's palette has a near match for. Blue, the first,
+    ## is what a marker with none, or one not in the list, gets.
+    mcBlue = "blue", mcRed = "red", mcOrange = "orange", mcYellow = "yellow",
+    mcGreen = "green", mcCyan = "cyan", mcPurple = "purple", mcPink = "pink",
+    mcWhite = "white"
+  Marker* = object
+    ## A named point (`dur` 0) or span on the timeline, in timeline frames.
+    start*, dur*: int64
+    name*, note*: string
+    color*: MarkerColor
+  SourceMarker* = object
+    ## A marker in the inputs' time, laid end to end, placed on the timeline
+    ## through the cuts. `stop` equal to `start` makes it a point.
+    start*, stop*: TimeSpec
+    name*, note*: string
+    color*: MarkerColor
+
+func hex*(c: MarkerColor): string {.raises: [].} =
+  ## The color as "#RRGGBB", for the formats that take any color.
+  case c
+  of mcBlue: "#2D7FF9"
+  of mcRed: "#E53935"
+  of mcOrange: "#FB8C00"
+  of mcYellow: "#FDD835"
+  of mcGreen: "#43A047"
+  of mcCyan: "#00ACC1"
+  of mcPurple: "#8E24AA"
+  of mcPink: "#EC407A"
+  of mcWhite: "#FFFFFF"
+
+func toMarkerColor*(s: string, color: var MarkerColor): bool {.raises: [].} =
+  ## Whether `s` names a marker color, setting `color` to it if so.
+  for c in MarkerColor:
+    if s == $c:
+      color = c
+      return true
+
 type mainArgs* = object
   inputs*: seq[string]
   videoHook*: VideoHook
   videoHookData*: pointer
 
   # Editing Options
-  margin*: (PackedInt, PackedInt) = (pack(true, 200), pack(true, 200)) # 0.2s
-  smooth*: (PackedInt, PackedInt) = (pack(true, 200), pack(true, 100)) # 0.2s,0.1s
+  margin*: (TimeSpec, TimeSpec) = (millis(200), millis(200))
+  smooth*: (TimeSpec, TimeSpec) = (millis(200), millis(100))
   edit*: EditExpr = edit(audioMethod())
   whenInactive*: Actions = aCut
   whenActive*: Actions = aNil
@@ -155,11 +203,12 @@ type mainArgs* = object
   `export`*: ExportSpec = ExportSpec(
     kind: exAuto, name: "Auto-Editor Media Group", version: 11)
   output*: string = ""
-  setAction*: seq[(Actions, PackedInt, PackedInt)]
-  adds*: seq[AddSpec]                             # `add:` overlays (see AddSpec)
-  layers*: seq[LayerSpec]                         # library-only overlays
-  transition*: PackedInt = pack(false, 0) # 0 disables; otherwise its duration
-  transitionMinCut*: PackedInt = pack(true, 1000) # 1 second
+  setAction*: seq[(Actions, TimeSpec, TimeSpec)]
+  markers*: seq[SourceMarker] # in the inputs' frames end to end, like setActionConcat
+  adds*: seq[AddSpec] # `add:` overlays (see AddSpec)
+  layers*: seq[LayerSpec] # library-only overlays
+  transition*: TimeSpec = frames(0) # 0 disables; otherwise its duration
+  transitionMinCut*: TimeSpec = millis(1000)
   placedTransitions*: seq[PlacedTransition] # library-only: chosen in an editor
 
   # URL download Options

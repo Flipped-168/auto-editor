@@ -1,6 +1,5 @@
-import std/[json, os, sets, tables]
+import std/[json, os, sets, strutils, tables]
 from std/math import round, hypot, ceil, sin, cos, PI
-
 import ../[action, ffmpeg, log, media, timeline]
 import ../util/[color, fun, rational]
 
@@ -23,6 +22,28 @@ const POS = -10800000.0
 
 proc rationalTime(rate, value: float): JsonNode =
   %*{"OTIO_SCHEMA": "RationalTime.1", "rate": rate, "value": value}
+
+proc markerNodes(tl: v3, rate: float): JsonNode =
+  ## The timeline's markers, for its top-level stack: OTIO has every one of
+  ## the marker colors by name, and a zero duration for a point.
+  result = newJArray()
+  for m in tl.markers:
+    # Premiere reads the note from `comment`; Resolve from its own metadata.
+    let metadata =
+      if m.note == "": newJObject()
+      else: %*{"Resolve_OTIO": {"Note": m.note}}
+    result.add %*{
+      "OTIO_SCHEMA": "Marker.2",
+      "metadata": metadata,
+      "name": m.name,
+      "color": toUpperAscii($m.color),
+      "marked_range": {
+        "OTIO_SCHEMA": "TimeRange.1",
+        "duration": rationalTime(rate, m.dur.float),
+        "start_time": rationalTime(rate, m.start.float)
+      },
+      "comment": m.note
+    }
 
 proc center(): JsonNode = %*{"X": 0.5, "Y": 0.5}
 
@@ -69,12 +90,10 @@ proc speedEffect(scalar: float): JsonNode =
     "time_scalar": scalar
   }
 
-proc opacityEffect(rate: float, pct: float): JsonNode =
+proc opacityEffect(rate: float, pct: float): JsonNode {.inline.} =
   effectNode("AE.ADBE Opacity", "Opacity", "", true, jarr(
     startParam("Opacity", 1, %pct, rate),
-    startParam("Blend Mode", 2, %18, rate),
-    startParam("Blend Mode", 3, %0, rate),
-  ))
+    startParam("Blend Mode", 2, %18, rate), startParam("Blend Mode", 3, %0, rate)))
 
 proc rotationParam(actions: Actions, srcStart, srcDur: float, clipDur: int,
     rate: float): JsonNode =
@@ -237,41 +256,33 @@ proc opacityFor(actions: Actions, srcStart, srcDur: float, clipDur: int,
       return effectNode("AE.ADBE Opacity", "Opacity", "", true, jarr(
         %*{"DisplayName": "Opacity", "ID": 1,
            "Keyframes": opacityKeyframes(a, srcStart, srcDur, clipDur, rate)},
-        startParam("Blend Mode", 2, %18, rate),
-        startParam("Blend Mode", 3, %0, rate),
-      ))
+        startParam("Blend Mode", 2, %18, rate), startParam("Blend Mode", 3, %0, rate)))
   opacityEffect(rate, 100.0)
 
-proc invertEffect(rate: float): JsonNode =
+proc invertEffect(rate: float): JsonNode {.inline.} =
   effectNode("AE.ADBE Invert", "Invert", "", false, jarr(
-    startParam("Channel", 1, %0, rate),
-    startParam("Blend With Original", 2, %0.0, rate),
-  ))
+    startParam("Channel", 1, %0, rate), startParam("Blend With Original", 2, %0.0, rate)))
 
-proc hflipEffect(): JsonNode =
+proc hflipEffect(): JsonNode {.inline.} =
   effectNode("AE.ADBE Horizontal Flip", "Horizontal Flip", "", false, newJArray())
 
-proc vflipEffect(): JsonNode =
+proc vflipEffect(): JsonNode {.inline.} =
   effectNode("AE.ADBE Vertical Flip", "Vertical Flip", "", false, newJArray())
 
-proc volumeEffect(): JsonNode =
+proc volumeEffect(): JsonNode {.inline.} =
   effectNode("Internal Volume Stereo", "Volume", "", true, jarr(
-    keyframeParam("Mute", 0),
-    keyframeParam("Level", 1),
-  ))
+    keyframeParam("Mute", 0), keyframeParam("Level", 1)))
 
-proc clipPanner(rate: float): JsonNode =
+proc clipPanner(rate: float): JsonNode {.inline.} =
   effectNode("PanProcessor", "Panner", "Panner", false, jarr(
     startParam("Balance", 0, %0.5, rate),
   ))
 
-proc audioFaderEffect(): JsonNode =
+proc audioFaderEffect(): JsonNode {.inline.} =
   effectNode("AudioFader", "Track", "", false, jarr(
-    keyframeParam("Volume", 0),
-    keyframeParam("Mute", 1),
-  ))
+    keyframeParam("Volume", 0), keyframeParam("Mute", 1)))
 
-proc trackPanner(): JsonNode =
+proc trackPanner(): JsonNode {.inline.} =
   effectNode("PanProcessor", "Panner", "Panner", false, jarr(
     keyframeParam("Balance", 0),
   ))
@@ -409,7 +420,8 @@ proc writeSolidPng(path: string, w, h: cint, bg: RGBColor) =
     error "Could not encode background PNG"
   var buf = newString(pkt.size)
   copyMem(addr buf[0], pkt.data, pkt.size)
-  writeFile(path, buf)
+  try: writeFile(path, buf)
+  except IOError: error "Cannot write to: " & path
 
   av_packet_free(addr pkt)
   av_frame_free(addr frame)
@@ -497,7 +509,8 @@ proc otioWrite*(name, output: string, tl: v3) =
   # picture doesn't cover the frame. (Premiere's color-matte generator references a
   # project-local item by GUID and can't be carried portably, so it isn't used.)
   var videoTrackNum = 0
-  if output != "-" and tl.bg != RGBColor(red: 0, green: 0, blue: 0):
+  if output != "-" and not isDevicePath(output) and
+      tl.bg != RGBColor(red: 0, green: 0, blue: 0):
     let (dir, nm, _) = splitFile(output)
     let pngPath = dir / (nm & "-bg.png")
     writeSolidPng(pngPath, tl.res[0], tl.res[1], tl.bg.toRgb)
@@ -535,38 +548,36 @@ proc otioWrite*(name, output: string, tl: v3) =
       # An audio-only timeline that gained `add:` overlays has a synthesized base
       # track with no source file; it exists only as a render canvas, so there is
       # nothing to reference here. Skip it (and any track left empty).
-      if clip.src == nil:
-        continue
-      if transitionLinks[j].incoming >= 0:
-        let t = transitions[transitionLinks[j].incoming]
-        if t.alignment == taStart:
-          clipArr.add gapNode(rate, 0)
+      if clip.src != nil:
+        if transitionLinks[j].incoming >= 0:
+          let t = transitions[transitionLinks[j].incoming]
+          if t.alignment == taStart:
+            clipArr.add gapNode(rate, 0)
+            clipArr.add transitionNode(rate, t, true)
+        if clip.start > cursor: clipArr.add gapNode(rate, clip.start - cursor)
+        let actions = tl.effects[clip.effects]
+        clipArr.add buildClip(clip, actions, ptrToMi[clip.src], urls[clip.src],
+          rate, tb = tl.tb, isVideo = true, linkId = linkIdFor(clip), nbCh = nbCh,
+          res = tl.res)
+        cursor = clip.start + clip.dur
+        if transitionLinks[j].outgoing >= 0:
+          let t = transitions[transitionLinks[j].outgoing]
           clipArr.add transitionNode(rate, t, true)
-      if clip.start > cursor: clipArr.add gapNode(rate, clip.start - cursor)
-      let actions = tl.effects[clip.effects]
-      clipArr.add buildClip(clip, actions, ptrToMi[clip.src], urls[clip.src],
-        rate, tb = tl.tb, isVideo = true, linkId = linkIdFor(clip), nbCh = nbCh,
-        res = tl.res)
-      cursor = clip.start + clip.dur
-      if transitionLinks[j].outgoing >= 0:
-        let t = transitions[transitionLinks[j].outgoing]
-        clipArr.add transitionNode(rate, t, true)
-        if t.alignment == taEnd:
-          clipArr.add gapNode(rate, 0)
-    if clipArr.len == 0:
-      continue
-    videoTrackNum += 1
-    children.add %*{
-      "OTIO_SCHEMA": "Track.1",
-      "metadata": newJObject(),
-      "name": "Video " & $videoTrackNum,
-      "source_range": nil,
-      "effects": newJArray(),
-      "markers": newJArray(),
-      "enabled": true,
-      "children": clipArr,
-      "kind": "Video"
-    }
+          if t.alignment == taEnd:
+            clipArr.add gapNode(rate, 0)
+    if clipArr.len != 0:
+      videoTrackNum += 1
+      children.add %*{
+        "OTIO_SCHEMA": "Track.1",
+        "metadata": newJObject(),
+        "name": "Video " & $videoTrackNum,
+        "source_range": nil,
+        "effects": newJArray(),
+        "markers": newJArray(),
+        "enabled": true,
+        "children": clipArr,
+        "kind": "Video"
+      }
 
   for i, track in tl.a:
     let clipArr = newJArray()
@@ -574,24 +585,23 @@ proc otioWrite*(name, output: string, tl: v3) =
     let transitionLinks = transitionPlan(track, transitions)
     var cursor = 0'i64
     for j, clip in track:
-      if clip.src == nil:
-        continue
-      if transitionLinks[j].incoming >= 0:
-        let t = transitions[transitionLinks[j].incoming]
-        if t.alignment == taStart:
-          clipArr.add gapNode(rate, 0)
+      if clip.src != nil:
+        if transitionLinks[j].incoming >= 0:
+          let t = transitions[transitionLinks[j].incoming]
+          if t.alignment == taStart:
+            clipArr.add gapNode(rate, 0)
+            clipArr.add transitionNode(rate, t, false)
+        if clip.start > cursor: clipArr.add gapNode(rate, clip.start - cursor)
+        let actions = tl.effects[clip.effects]
+        clipArr.add buildClip(clip, actions, ptrToMi[clip.src], urls[clip.src],
+          rate, tb = tl.tb, isVideo = false, linkId = linkIdFor(clip), nbCh = nbCh,
+          res = tl.res)
+        cursor = clip.start + clip.dur
+        if transitionLinks[j].outgoing >= 0:
+          let t = transitions[transitionLinks[j].outgoing]
           clipArr.add transitionNode(rate, t, false)
-      if clip.start > cursor: clipArr.add gapNode(rate, clip.start - cursor)
-      let actions = tl.effects[clip.effects]
-      clipArr.add buildClip(clip, actions, ptrToMi[clip.src], urls[clip.src],
-        rate, tb = tl.tb, isVideo = false, linkId = linkIdFor(clip), nbCh = nbCh,
-        res = tl.res)
-      cursor = clip.start + clip.dur
-      if transitionLinks[j].outgoing >= 0:
-        let t = transitions[transitionLinks[j].outgoing]
-        clipArr.add transitionNode(rate, t, false)
-        if t.alignment == taEnd:
-          clipArr.add gapNode(rate, 0)
+          if t.alignment == taEnd:
+            clipArr.add gapNode(rate, 0)
     children.add %*{
       "OTIO_SCHEMA": "Track.1",
       "metadata": {"PremierePro_OTIO": {"AudioChannels": {
@@ -623,7 +633,7 @@ proc otioWrite*(name, output: string, tl: v3) =
     "name": name,
     "source_range": nil,
     "effects": newJArray(),
-    "markers": newJArray(),
+    "markers": markerNodes(tl, rate),
     "enabled": true,
     "children": children
   }
@@ -632,4 +642,5 @@ proc otioWrite*(name, output: string, tl: v3) =
   if output == "-":
     echo pretty(timeline, indent = 4)
   else:
-    writeFile(output, pretty(timeline, indent = 4))
+    try: writeFile(output, pretty(timeline, indent = 4))
+    except IOError: error "Cannot write to: " & output

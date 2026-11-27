@@ -96,6 +96,42 @@ func assText(text: string): string =
     of '{', '}': result.add "\\" & c
     else: result.add c
 
+func eventText(text: string, ass: bool): string =
+  if ass:
+    for c in text:
+      if c == '\n': result.add "\\N" else: result.add c
+  else:
+    result = assText(text)
+
+func cellLines(text: string, ass: bool): seq[seq[string]] =
+  if not ass:
+    for line in text.splitLines():
+      result.add @[]
+      for ch in line.runes: result[^1].add assText($ch)
+  else:
+    result = @[newSeq[string]()]
+    var tags = ""
+    var i = 0
+    while i < text.len:
+      let close = (if text[i] == '{': text.find('}', i + 1) else: -1)
+      if close >= 0:
+        tags &= text[i .. close].replace("\n", "\\N")
+        i = close + 1
+      elif text[i] == '\n' or
+          text[i] == '\\' and i + 1 < text.len and text[i + 1] in {'N', 'n'}:
+        result.add @[]
+        tags = ""
+        i += (if text[i] == '\n': 1 else: 2)
+      elif text[i] == '\\' and i + 1 < text.len and text[i + 1] == 'h':
+        result[^1].add tags & "\\h"
+        i += 2
+      else:
+        var n = 1
+        while n < text.runeLenAt(i) and i + n < text.len and text[i + n].ord in 0x80..0xbf:
+          inc n
+        result[^1].add tags & text[i ..< i + n]
+        i += n
+
 func tagLang*(tag: string): string =
   ## The ISO 639-1 code libass's line breaking knows for a stream's language
   ## tag, which containers store as ISO 639-2; "" for other languages.
@@ -137,10 +173,10 @@ func vertAlignParts(align: uint8): tuple[h, v: string] =
   let v = (if "top" in name: "top" elif "bottom" in name: "bottom" else: "middle")
   (h, v)
 
-func verticalEvents(text: string, cell, w, h: float, align: uint8): string =
-  let lines = text.splitLines()
+func verticalEvents(text: string, ass: bool, cell, w, h: float, align: uint8): string =
+  let lines = cellLines(text, ass)
   var maxChars = 0
-  for line in lines: maxChars = max(maxChars, line.runeLen)
+  for line in lines: maxChars = max(maxChars, line.len)
   let totalW = lines.len.float * cell
   let totalH = maxChars.float * cell
   let (mx, my) = (w * 0.05, h * 0.05)
@@ -154,13 +190,11 @@ func verticalEvents(text: string, cell, w, h: float, align: uint8): string =
     of "bottom": h - my - totalH
     else: (h - totalH) / 2
   for i, line in lines:
-    var j = 0
-    for ch in line.runes:
+    for j, glyph in line:
       let cx = x0 + totalW - cell * (i.float + 1) + cell / 2
       let cy = y0 + cell * j.float + cell / 2
       result &= &"Dialogue: 0,0:00:00.00,9:59:59.99,Default,,0,0,0,," &
-        &"{{\\an5\\pos({cx:.2f},{cy:.2f})}}{assText($ch)}\n"
-      inc j
+        &"{{\\an5\\pos({cx:.2f},{cy:.2f})}}{glyph}\n"
 
 func textScript(text: Action, w, h: cint): string =
   let size = h.float * 0.08
@@ -169,9 +203,10 @@ func textScript(text: Action, w, h: cint): string =
   let events =
     if text.burnVertical:
       let fontsize = (if text.burnSize > 0: text.burnSize.float * h.float / 100 else: size)
-      verticalEvents(text.burnFile, fontsize * 1.15, w.float, h.float, text.burnAlign)
+      verticalEvents(text.burnFile, text.burnAss, fontsize * 1.15, w.float, h.float, text.burnAlign)
     else:
-      &"Dialogue: 0,0:00:00.00,9:59:59.99,Default,,0,0,0,,{assText(text.burnFile)}\n"
+      &"Dialogue: 0,0:00:00.00,9:59:59.99,Default,,0,0,0,," &
+        &"{eventText(text.burnFile, text.burnAss)}\n"
   &"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {w}
@@ -309,6 +344,8 @@ when defined(libass):
         dec.subtitle_header_size)
     let packet = container.packet
     var seen: set[Script]
+    # Cues are a sliver of the file: let the demuxer skip the video and audio.
+    container.setActiveStream(st.index)
     while av_read_frame(fmt, packet) >= 0:
       defer: av_packet_unref(packet)
       if packet.stream_index != st.index: continue
@@ -448,8 +485,7 @@ when defined(libass):
       for i in 1 .. 2: result[i] += 0.5
 
   proc at(frame: ptr AVFrame, c: AVComponentDescriptor, x, y: int): pointer =
-    cast[pointer](cast[int](frame.data[c.plane]) + y * frame.linesize[c.plane].int +
-      x * c.step.int + c.offset.int)
+    addr frame.planeRow(c.plane.int, y)[x * c.step.int + c.offset.int]
 
   proc load(p: pointer, wide: bool): int =
     if wide: cast[ptr uint16](p)[].int else: cast[ptr uint8](p)[].int
@@ -541,7 +577,7 @@ proc burn*(b: var SubBurner, frame: ptr AVFrame, burn: Action, secs: float,
     var (img, i) = (images, 0)
     while img != nil:
       if i == drawn[].len: drawn[].add Drawn()
-      let n = int(img.h * img.stride)
+      let n = (if img.h > 0 and img.w > 0: int((img.h - 1) * img.stride + img.w) else: 0)
       # libass makes some bitmaps, like a box's, anew each frame, so a change
       # it reports can still leave an image the same.
       template same(e: Drawn): bool =

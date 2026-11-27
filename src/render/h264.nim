@@ -1,3 +1,4 @@
+import std/sequtils
 import ../ffmpeg
 import ./smart
 
@@ -42,11 +43,11 @@ func h264IsCopyBoundary*(data: ptr uint8, size: int): bool =
       let codeLen = startCodeLen(bytes, size, pos)
       if codeLen == 0:
         inc pos
-        continue
-      let nal = pos + codeLen
-      if nal < size and (bytes[nal] and 0x1f) == 5:
-        return true
-      pos = nal + 1
+      else:
+        let nal = pos + codeLen
+        if nal < size and (bytes[nal] and 0x1f) == 5:
+          return true
+        pos = nal + 1
     else:
       if pos + 4 > size:
         break
@@ -82,6 +83,10 @@ proc annexBToAvcC*(data: ptr uint8, size: int): seq[uint8] =
     else: discard
     pos += n
   if sps.len == 0 or pps.len == 0 or sps[0].len < 4:
+    return @[]
+  # avcC counts SPSs in five bits, PPSs in eight and lengths in sixteen.
+  if sps.len > 31 or pps.len > 255 or
+      (sps & pps).anyIt(it.len > 0xffff):
     return @[]
   result = @[1'u8, sps[0][1], sps[0][2], sps[0][3], 0xff'u8,
     0xe0'u8 or uint8(sps.len)]
@@ -121,7 +126,7 @@ proc h264SupportsPartialLossless*(format: cint, header: seq[uint8]): bool =
   ## it has none (MPEG-TS).
   if format != AV_PIX_FMT_YUV420P.cint or header.len == 0:
     return false
-  let extra = unsafeAddr header[0]
+  let extra = addr header[0]
   # Annex B sources get their samples and an avcC rewritten as they copy.
   if isAnnexB(extra, header.len):
     return annexBToAvcC(extra, header.len).len > 0
