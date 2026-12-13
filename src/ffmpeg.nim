@@ -47,13 +47,25 @@ func toAVRational*(s: string): AVRational {.raises: [ValueError].} =
   if result.num == 0:
     raise newException(ValueError, "Rational cannot be zero: " & s)
 
+const maxFrameRate* = 1000
+
 func parseFrameRate*(s: string): AVRational {.raises: [ValueError].} =
   case s
   of "ntsc": AVRational(num: 30000, den: 1001)
   of "ntsc_film": AVRational(num: 24000, den: 1001)
   of "pal": AVRational(num: 25, den: 1)
   of "film": AVRational(num: 24, den: 1)
-  else: toAVRational(s)
+  else:
+    let rate = toAVRational(s)
+    # A negative rate gives negative frame counts.
+    if (rate.num < 0) != (rate.den < 0):
+      raise newException(ValueError, "Frame rate cannot be negative: " & s)
+    # Analysis works a frame at a time: its cost grows with the rate, and
+    # past the sample rate a frame holds no audio to measure.
+    if rate.float64 > maxFrameRate:
+      raise newException(ValueError,
+        "Frame rate cannot be above " & $maxFrameRate & ": " & s)
+    rate
 
 type
   AVMediaType* = cint
