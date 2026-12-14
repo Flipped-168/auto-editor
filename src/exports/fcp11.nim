@@ -1,7 +1,7 @@
 import std/[algorithm, strformat, strutils, tables]
 from std/math import ceil, round
 import ../[ffmpeg, log, media, timeline]
-import ../lib/[lang, paths]
+import ../lib/[cliputil, lang, paths]
 import ../util/[abspath, rational, speedmap, xml]
 
 #[
@@ -191,11 +191,22 @@ proc addMarkers(asset: XmlNode, tl: v3, clip: Clip, startPoint: int64,
       asset.add marker
 
 proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
-    ptrToIdx: Table[ptr string, int], clip: Clip): (XmlNode, int64) =
+    ptrToIdx: Table[ptr string, int], clip: Clip, resolve: bool): (XmlNode, int64) =
   ## The clip's element, and its media's start point.
   let i = ptrToIdx.getOrDefault(clip.src)
   let startPoint = parseSMPTE(sources[i].timecode, tl.tb)
   let srcDur = int(sources[i].duration * tl.tb)
+  let effectGroup = tl.effects[clip.effects]
+  let map = initSpeedMap(effectGroup)
+  # Resolve reads no hold from a time map, and shows the frame after the
+  # one a slowed clip is in, so a hold plays slowly inside the frame before.
+  let slow = resolve and map.mean == 0
+  let hold = map.mean == 0 and not slow
+  let speed = (if slow: holdSpeed(clip.dur) else: map.mean)
+  let clipIn =
+    if slow: int64(round(max(0.0, clip.offset.float - 0.6) / speed))
+    elif hold: 0'i64 # a hold's own time is only its length
+    else: clip.offset
 
   let asset = newElement("asset-clip")
   asset.attrs = {
@@ -203,7 +214,7 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
     "ref": "r" & $(i * 2 + 2),
     "offset": fraction(clip.start, tl.tb),
     "duration": fraction(clip.dur, tl.tb),
-    "start": fraction(clip.offset + startPoint, tl.tb),
+    "start": fraction(clipIn + startPoint, tl.tb),
     "tcFormat": "NDF"
   }.toXmlAttributes
 
@@ -212,8 +223,6 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
   # See the "Time Maps" section. Points map the clip's own time, which its
   # start is in, to its media's, across the whole asset.
   # https://developer.apple.com/documentation/professional_video_applications/fcpxml_reference/story_elements/timemap/
-  let effectGroup = tl.effects[clip.effects]
-  let map = initSpeedMap(effectGroup)
   if map.mean != 1.0 or map.ramp:
     let timemap = newElement("timeMap")
     # A template, not a closure: capturing `tl` would copy the whole
@@ -223,13 +232,28 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
       p.attrs = {"time": fraction(time, tl.tb), "value": mediaFraction(value, tl.tb),
         "interp": interp}.toXmlAttributes
       timemap.add p
-    point(0, 0.0, "smooth2")
-    if not map.ramp:
+    if hold:
+      # Two points on one media time, as Final Cut writes a hold.
+      point(0, clip.offset.float, "linear")
+      point(clip.dur, clip.offset.float, "linear")
+    elif not map.ramp:
       # A whole frame for the time, so the value follows from it: rounding
       # the time alone would change the slope, which is the speed.
-      let t = max(1'i64, int64(srcDur.float / map.mean))
-      point(t, t.float * map.mean, "smooth2")
+      let t = max(1'i64, int64(srcDur.float / speed))
+      if resolve and not slow:
+        # Resolve shows the frame after the one a sped clip is in, where the
+        # render shows the nearest, so its map runs half a media frame late:
+        # a little under, for a clip halfway between two frames to round up.
+        for (time, value) in [(0'i64, 0.0), (t, t.float * speed)]:
+          let p = newElement("timept")
+          p.attrs = {"time": mediaFraction(time.float + 0.49 / speed, tl.tb),
+            "value": mediaFraction(value, tl.tb), "interp": "smooth2"}.toXmlAttributes
+          timemap.add p
+      else:
+        point(0, 0.0, "smooth2")
+        point(t, t.float * speed, "smooth2")
     else:
+      point(0, 0.0, "smooth2")
       # Straight lines between frames along the ramp follow it closely;
       # before and after the clip the media plays at its end speeds.
       if clip.offset > 0: point(clip.offset, map.mean * clip.offset.float, "linear")
@@ -245,6 +269,11 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
         point(clip.offset + clip.dur + int64(ceil((srcDur.float - value) / last)),
           srcDur.float, "linear")
     asset.add timemap
+  if slow:
+    # A hold is silent, where the slowed clip standing in for one isn't.
+    let mute = newElement("adjust-volume")
+    mute.attrs = {"amount": "-96dB"}.toXmlAttributes
+    asset.add mute
   (asset, startPoint)
 
 proc addTransition(spine: XmlNode, tl: v3, dissolveId: string,
@@ -353,7 +382,7 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
     for i in countdown(tl.a.len - 1, 1):
       for clip in tl.a[i]:
         if clip.src != nil:
-          discard spine.makeClip(tl, sources, ptrToIdx, clip)
+          discard spine.makeClip(tl, sources, ptrToIdx, clip, resolve)
 
   let plan = transitionPlan(clips, transitions)
   let orders = cueOrders(tl)
@@ -365,7 +394,7 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
       if plan[i].incoming >= 0 and
           transitions[plan[i].incoming].alignment == taStart:
         spine.addTransition(tl, dissolveId, transitions[plan[i].incoming])
-      let (asset, startPoint) = spine.makeClip(tl, sources, ptrToIdx, clip)
+      let (asset, startPoint) = spine.makeClip(tl, sources, ptrToIdx, clip, resolve)
       # Cues up to the next clip with media belong to this one: a gap writes
       # no element, and cues before the first clip or after the last are
       # those clips' too.
