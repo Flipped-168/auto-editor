@@ -185,11 +185,16 @@ proc note(p: Probes, path: string) =
   if path notin p.stamps: p.stamps[path] = fileStamp(path)
 
 proc container*(p: Probes, path: string): InputContainer =
-  ## `path` opened. Analyses rewind it before reading, so builds can share it.
+  ## `path` opened. Builds can share it: whoever reads it rewinds it first,
+  ## or opens the file again where a rewind won't do (`unread`, `atStart`).
   p.cns.withValue(path, cn): return cn[]
   p.note(path)
   result = (try: av.open(path) except IOError as e: error e.msg)
   p.cns[path] = result
+
+func holds*(p: Probes, path: string): bool =
+  ## Whether `path` is open already, and so may have been read.
+  path in p.cns
 
 proc probe*(p: Probes, path: string): MediaInfo =
   ## `path`'s media info, probed once while `p` keeps it. `p` may be nil.
@@ -221,6 +226,12 @@ proc forget*(p: Probes, path: string) =
   p.infos.del path
   p.stamps.del path
   p.lengths.del path
+
+proc release*(p: Probes, path: string) =
+  ## Close `path`, keeping what was learned from it.
+  if path in p.cns:
+    p.cns[path].close()
+    p.cns.del path
 
 proc close*(p: Probes) =
   for cn in p.cns.values: cn.close()

@@ -1,10 +1,21 @@
-import std/[json, strformat, tables]
+import std/[json, strformat, strutils, tables]
 import ../[action, av, ffmpeg, log, media, timeline]
 import ../lib/[audioutil, lang]
 import ../util/[color, rational]
 
-proc parseActionOrErr(val: string): Action {.raises: [AutoEditorError].} =
-  try: parseAction(val)
+proc addEffect(list: var seq[Action], val: string) {.raises: [AutoEditorError].} =
+  ## Add the action `val` holds. A color adjustment's fields are an action
+  ## each on the way in; older files hold them in one string, joined by
+  ## commas.
+  const colorFields = ["brighthue:", "contrast:", "saturation:"]
+  var isColor = false
+  for field in colorFields:
+    if val.startsWith(field): isColor = true
+  try:
+    if isColor:
+      for part in val.split(','): list.addSimplifying parseAction(part)
+    else:
+      list.addSimplifying parseAction(val)
   except ActionParseError as e: error e.msg
 
 type EffectMemo = Table[seq[string], uint32]
@@ -55,7 +66,7 @@ proc parseClip(node: JsonNode, interner: var StringInterner,
         group = aCut
         break
       elif effectStr != "nil":
-        list.add parseActionOrErr(effectStr)
+        list.addEffect effectStr
     if group.isEmpty:
       try: group = newActions(list)
       except ActionParseError: error "Too many actions"
@@ -240,7 +251,8 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
   result.validateTransitions()
 
 
-proc parseV2*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [AutoEditorError].} =
+proc parseV2*(jsonNode: JsonNode, interner: var StringInterner,
+    probes: Probes = nil): v3 {.raises: [AutoEditorError].} =
   let input = jsonNode{"source"}.getStr("")
   if input == "":
     error "source is a required field"
@@ -272,7 +284,7 @@ proc parseV2*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
             group = aCut
             break
           elif s != "nil":
-            list.add parseActionOrErr(s)
+            list.addEffect s
         if group.isEmpty:
           try: group = newActions(list)
           except ActionParseError: error "Too many actions"
@@ -294,11 +306,12 @@ proc parseV2*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
           error "Invalid effect index"
         clips.add Clip2(start: start, `end`: `end`, effect: indexMap[effIdx])
 
-  let mi = (try: initMediaInfo(input) except IOError as e: error e.msg)
+  let mi = probes.probe(input)
   result = toNonLinear2(ptrInput, tb, mi, clips, effects)
 
 
-proc parseV1*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [AutoEditorError].} =
+proc parseV1*(jsonNode: JsonNode, interner: var StringInterner,
+    probes: Probes = nil): v3 {.raises: [AutoEditorError].} =
   let input = jsonNode{"source"}.getStr("")
   if input == "":
     error "source is a required field"
@@ -321,7 +334,7 @@ proc parseV1*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
     let speed = chunkNode[2].getFloat()
     chunks.add (start, `end`, speed)
 
-  let mi = (try: initMediaInfo(input) except IOError as e: error e.msg)
+  let mi = probes.probe(input)
   var tb: AVRational
   let tbString = jsonNode{"timebase"}.getStr("")
   if tbString != "":
@@ -334,13 +347,14 @@ proc parseV1*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
     tb = AVRational(num: 30, den: 1)
   result = toNonLinear(ptrInput, tb, mi, chunks)
 
-proc readJson*(jsonStr: string, interner: var StringInterner): v3 {.raises: [AutoEditorError].} =
+proc readJson*(jsonStr: string, interner: var StringInterner,
+    probes: Probes = nil): v3 {.raises: [AutoEditorError].} =
   let jsonNode = try: parseJson(jsonStr)
     except CatchableError as e: error "Invalid JSON: " & e.msg
   let version = jsonNode{"version"}.getStr("unknown")
 
   case version:
     of "3": return parseV3(jsonNode, interner)
-    of "2": return parseV2(jsonNode, interner)
-    of "1": return parseV1(jsonNode, interner)
+    of "2": return parseV2(jsonNode, interner, probes)
+    of "1": return parseV1(jsonNode, interner, probes)
     else: error &"Unsupported version: {version}"
