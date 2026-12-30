@@ -1,4 +1,4 @@
-import std/[algorithm, deques, strformat, strutils]
+import std/[algorithm, atomics, deques, strformat, strutils]
 from std/math import round
 import ../[action, av, ffmpeg, log, timeline]
 import ../util/rational
@@ -118,13 +118,14 @@ proc supportsStream(input: InputContainer, stream: ptr AVStream,
   else:
     false
 
-proc packetIsCopyBoundary(codecId: AVCodecID, data: ptr uint8, size: int): bool =
+proc packetIsCopyBoundary(codecId: AVCodecID, data: ptr uint8, size: int,
+    annexB: bool): bool =
   ## FFmpeg's AV1 parser marks only independently decodable packets as key.
   ## VP9's container flag is less strict, so also inspect its frame header.
   if codecId == ID_H264:
-    h264IsCopyBoundary(data, size)
+    h264IsCopyBoundary(data, size, annexB)
   elif codecId == ID_HEVC:
-    hevcIsCopyBoundary(data, size)
+    hevcIsCopyBoundary(data, size, annexB)
   elif codecId == ID_VP9:
     vp9IsKeyframe(data, size)
   elif codecId == ID_AV1:
@@ -157,10 +158,28 @@ proc fillLeadingDts*(packets: openArray[ptr AVPacket], nextDts, frameDuration: i
   for i, p in packets:
     p.dts = last - (packets.len - i).int64 * frameDuration
 
+proc keyDtsLead(input: InputContainer, stream: ptr AVStream,
+    frameTb: AVRational): int64 =
+  ## How many frames the first keyframe's DTS is ahead of its PTS: the lead
+  ## every copied GOP starts with. `video_delay` can be less: OBS writes two
+  ## frames of lead on a stream that reorders by one.
+  input.seek(input.startPts(stream), stream = stream)
+  while av_read_frame(input.formatContext, input.packet) >= 0:
+    let packet = input.packet
+    let found = packet.stream_index == stream.index and
+      (packet.flags and AV_PKT_FLAG_KEY) != 0
+    if found and packet.pts != AV_NOPTS_VALUE and packet.dts != AV_NOPTS_VALUE:
+      result = av_rescale_q(packet.pts - packet.dts, stream.time_base, frameTb)
+    av_packet_unref(packet)
+    if found: break
+
 proc scanGops(input: InputContainer, stream: ptr AVStream, fps: AVRational,
-    codecId: AVCodecID):
-    tuple[keyframes: seq[int64], sourceEnd: int64, steady: bool] =
+    codecId: AVCodecID, annexB: bool):
+    tuple[keyframes: seq[int64], sourceEnd: int64, steady, oneLead: bool] =
   ## `steady` is whether every frame from the first to the last has one packet.
+  ## `oneLead` is whether every keyframe's DTS is as far ahead of its PTS.
+  var lead = low(int64)
+  result.oneLead = true
   let start = input.startPts(stream)
   var frames: seq[int64]
   while av_read_frame(input.formatContext, input.packet) >= 0:
@@ -169,8 +188,12 @@ proc scanGops(input: InputContainer, stream: ptr AVStream, fps: AVRational,
       let frame = frameAt(packet.pts - start, stream.time_base, fps)
       result.sourceEnd = max(result.sourceEnd, frame + 1)
       frames.add frame
+      if (packet.flags and AV_PKT_FLAG_KEY) != 0 and packet.dts != AV_NOPTS_VALUE:
+        let l = av_rescale_q(packet.pts - packet.dts, stream.time_base, av_inv_q(fps))
+        if lead != low(int64) and l != lead: result.oneLead = false
+        lead = l
       if (packet.flags and AV_PKT_FLAG_KEY) != 0 and
-          packetIsCopyBoundary(codecId, packet.data, packet.size.int):
+          packetIsCopyBoundary(codecId, packet.data, packet.size.int, annexB):
         result.keyframes.add frame
     av_packet_unref(packet)
 
@@ -267,11 +290,20 @@ proc partialLosslessPlan*(output: OutputContainer, tl: v3, args: mainArgs,
   if stream.codecpar.field_order notin [0.cint, 1]:
     skip "the source is interlaced"
 
-  let (keyframes, sourceEnd, steady) = scanGops(input, stream, tl.tb, codecId)
+  var annexB = false
+  if codecId.isNalCodec:
+    let header = sourceHeader(input, stream, codecId)
+    annexB = header.len > 0 and isAnnexB(addr header[0], header.len)
+  let (keyframes, sourceEnd, steady, oneLead) = scanGops(input, stream, tl.tb,
+    codecId, annexB)
   # Matroska gives a variable frame rate's nominal rate as its average. Copied
   # packets keep their own times, which then collide with re-encoded frames'.
   if not steady:
     skip "the source's frame rate varies"
+  # Copied GOPs are given the first keyframe's lead. A file joined from two
+  # encodes can lead by more later on, and the muxer refuses those packets.
+  if not oneLead:
+    skip "the source's keyframes lead their decode times by different amounts"
   for clip in parts:
     if clip.offset < 0 or clip.offset >= sourceEnd or
         clip.offset + clip.dur > sourceEnd + 1:
@@ -337,7 +369,11 @@ proc initPartialEncoder(video: VideoSettings, par: ptr AVCodecParameters,
   encoder.priv_data.setOpt("forced-idr", 1)
   if codecId == ID_HEVC:
     # As in a full render: QuickTime can't seek to an open GOP's leading frames.
-    encoder.priv_data.setOpt("x265-params", "log-level=error:open-gop=0")
+    # x265 leads its DTS by two frames for a B-pyramid, even with the one
+    # B-frame it's given here: more than the copied GOPs beside it leave.
+    let pyramid = (if par.video_delay < 2: ":b-pyramid=0" else: "")
+    encoder.priv_data.setOpt("x265-params",
+      "log-level=error:open-gop=0" & pyramid)
   encoder.open()
   return encoder
 
@@ -348,8 +384,10 @@ func holdsFrames(tb, frameTb: AVRational): bool =
 
 proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     args: mainArgs, video: VideoSettings, cache: MediaCache,
-    spans: seq[SmartSpan], keyframes: seq[int64], codecId: AVCodecID):
+    spans: seq[SmartSpan], keyframes: seq[int64], codecId: AVCodecID,
+    stop: ptr Atomic[bool] = nil):
     (ptr AVStream, iterator(): (ptr AVPacket, int64)) =
+  ## A set `stop` ends the iterator at its next call, freeing what it holds.
   # What this returns outlives the call, and capturing a timeline would copy
   # it whole. So it is borrowed, by a pointer the caller takes: the address of
   # a `v3` parameter can be that of a temporary made for the call. The caller
@@ -426,7 +464,8 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     sourceRecord.setLen(outputStream.codecpar.extradata_size)
     copyMem(addr sourceRecord[0], outputStream.codecpar.extradata,
       sourceRecord.len)
-  let sourceDelay = max(sourceStream.codecpar.video_delay, 0).int64
+  let sourceDelay = max(max(sourceStream.codecpar.video_delay, 0).int64,
+    keyDtsLead(templateInput, sourceStream, av_inv_q(tl.tb)))
   templateInput.close()
 
   # A transition's frames come from the timeline's renderer, which only
@@ -438,7 +477,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     if span.rendered: blends.add span.srcStart .. span.srcEnd - 1
   if blends.len > 0:
     (blendEncoder, _, blended) = makeNewVideoFrames(output, timeline,
-      args, video, cache, only = blends, encode = false)
+      args, video, cache, only = blends, encode = false, stop = stop)
 
   debug &"Using {label} partial-lossless rendering: copying " &
     &"{stats.copiedFrames}/{tl.len} frames across {spans.len} spans " &
@@ -506,6 +545,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     var emitted = 0'i64
     var recvRun = 0
     var reorderFrames = 0'i64
+    var runLead = 0'i64
     var encoded: Deque[(ptr AVPacket, int64)] # received, awaiting their turn
     var ready: Deque[(ptr AVPacket, int64)]
 
@@ -533,7 +573,16 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
         # decode delay between DTS and PTS, as one with B-frames does.
         outPacket.dts = outPacket.pts - sourceDelay
       elif reuse:
-        outPacket.dts = spans[runFirst[recvRun]].outStart - reorderFrames + k
+        # No later than a copied GOP's would be, or the last ones of a run
+        # collide with the first of the GOP copied after it.
+        outPacket.dts = spans[runFirst[recvRun]].outStart -
+          max(reorderFrames, sourceDelay) + k
+      elif outPacket.dts != AV_NOPTS_VALUE and outPacket.pts != AV_NOPTS_VALUE:
+        # A run's first packet is its first frame. An encoder that leads by
+        # less than the copied GOPs do would have its last packets land on
+        # the first of the GOP copied after it.
+        if k == 0: runLead = outPacket.pts - outPacket.dts
+        outPacket.dts -= max(0'i64, sourceDelay - runLead)
       outPacket.stream_index = outputStream.index
       if isNal:
         outPacket.normalizeLengthPrefixed(
@@ -713,7 +762,6 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     var sawDts = false
     var undated: seq[ptr AVPacket] # leading packets awaiting a DTS
     let frameDuration = max(1'i64, av_rescale_q(1, frameTb, stream.time_base))
-    let reorderDelay = max(stream.codecpar.video_delay.int64, 0)
 
     template queueCopied(p: ptr AVPacket) =
       if retime and p.time_base != frameTb:
@@ -739,6 +787,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
     while true:
       if ready.len > 0:
         yield ready.popFirst()
+        if stop != nil and stop[].load(): break
         continue
       if spanIndex >= spans.len:
         break
@@ -786,7 +835,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
         # GOP: reordering can place an in-range picture after this one.
         let atBoundary = codecId != ID_HEVC or
           packetIsCopyBoundary(codecId, sourcePacket.data,
-            sourcePacket.size.int)
+            sourcePacket.size.int, sourceAnnexB)
         av_packet_unref(sourcePacket)
         if atBoundary:
           endCopy()
@@ -796,7 +845,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
         continue
       if first and ((sourcePacket.flags and AV_PKT_FLAG_KEY) == 0 or
           not packetIsCopyBoundary(codecId, sourcePacket.data,
-            sourcePacket.size.int)):
+            sourcePacket.size.int, sourceAnnexB)):
         av_packet_unref(sourcePacket)
         continue
       let isFirst = first
@@ -809,7 +858,7 @@ proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
         # decode order avoids carrying CRA/RASL preroll offsets across an
         # edit boundary and matches the encoder's configured reorder delay.
         outPacket.pts = span.outStart + sourceFrame - span.srcStart
-        outPacket.dts = span.outStart - reorderDelay + copied
+        outPacket.dts = span.outStart - sourceDelay + copied
         outPacket.duration = 1
         outPacket.time_base = frameTb
         inc copied
