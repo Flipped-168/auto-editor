@@ -482,8 +482,17 @@ proc newSwsCtx(): ptr SwsContext =
   # sws_alloc_context defaults to a single thread.
   result.setOpt("threads", 0)
 
+func rangeOf(frame: ptr AVFrame): cint =
+  ## A YUV frame's color range: one without a tag is limited, unless its
+  ## format says otherwise.
+  if AVPixelFormat(frame.format).limitedTwin != AV_PIX_FMT_NONE: 2
+  elif frame.color_range == 0: 1
+  else: frame.color_range
+
 proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
-    height: cint = 0, ctx: ptr SwsContext = nil): ptr AVFrame =
+    height: cint = 0, ctx: ptr SwsContext = nil, colorRange: cint = 0): ptr AVFrame =
+  ## With a `colorRange` (1 limited, 2 full), a YUV result is converted to
+  ## it; without, it keeps the frame's.
   if frame == nil:
     return nil
 
@@ -493,7 +502,9 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
   let dstWidth = if width > 0: width else: srcWidth
   let dstHeight = if height > 0: height else: srcHeight
 
-  if srcFormat == format and srcWidth == dstWidth and srcHeight == dstHeight:
+  let toRange = (if format.isRgb: 0.cint else: colorRange)
+  if srcFormat == format and srcWidth == dstWidth and srcHeight == dstHeight and
+      (toRange == 0 or frame.rangeOf == toRange):
     return frame
 
   let newFrame = av_frame_alloc()
@@ -524,6 +535,8 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
     # the same matrix and range restores the stream's samples.
     newFrame.color_range = frame.color_range
     newFrame.colorspace = frame.colorspace
+  if toRange != 0:
+    newFrame.color_range = toRange
 
   var ret = av_frame_get_buffer(newFrame, 32)
   if ret < 0:
@@ -1096,7 +1109,7 @@ func scaledVideoResolution*(resolution: (int32, int32),
   (side(resolution[0]), side(resolution[1]))
 
 proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
-    args: mainArgs,
+    opts: RenderOptions,
     video: VideoSettings, myCache: MediaCache, startIndex = 0'i64,
     stop: ptr Atomic[bool] = nil, keep: VideoSources = nil,
     only: seq[Slice[int64]] = @[], encode = true):
@@ -1181,13 +1194,14 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
         (vstream.codecpar.codec_id in imageCodecs and
         (demuxer == "image2" or demuxer.endsWith("_pipe")))
 
-  let (targetWidth, targetHeight) = scaledVideoResolution(tl.res, video.scale)
+  let scale = video.scaleFactor
+  let (targetWidth, targetHeight) = scaledVideoResolution(tl.res, scale)
   # FFmpeg's bound on a frame, whose planes it sizes in an int. Past it an
   # encoder only says its arguments are invalid.
   if (targetWidth.int64 + 128) * (targetHeight.int64 + 128) >= high(int32) div 8:
-    if video.scale == 1.0:
+    if scale == 1.0:
       error &"A {targetWidth}x{targetHeight} video is larger than a frame can be"
-    error &"A scale of {video.scale} makes a {tl.res[0]}x{tl.res[1]} video " &
+    error &"A scale of {scale} makes a {tl.res[0]}x{tl.res[1]} video " &
       "larger than a frame can be"
   # Configured effect graphs, static source rotations included, one per key.
   # A frame can run several (a chain like `blur,brightness`, or an effect on
@@ -1204,7 +1218,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
   # math runs once, not every frame, however many layers are masked. Freed
   # like the graphs, once a whole frame passes without it.
   var mattes: seq[tuple[key: MatteKey, matte: ptr AVFrame, usedAt: int64]] = @[]
-  let needsScaling = video.scale != 1.0
+  let needsScaling = scale != 1.0
 
   if encode: debug &"Creating video stream with codec: {video.codec}"
   let wanted = initCodec(video.codec)
@@ -1304,7 +1318,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
         scanned = keyframeIndexOf(scan.keyframes, defaultInterval)
         debug &"Source {src[]}: {st.times.len} frames timed"
 
-      if args.noSeek:
+      if not opts.seek:
         st.kfFrames = @[]
         st.hasKfIndex = false
         st.kfInterval = high(int)
@@ -1326,13 +1340,36 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
           encoderCtx.pix_fmt != AV_PIX_FMT_NONE:
         pix_fmt = AVPixelFormat(cn.video[0].codecpar.format)
 
-  let userFmt = video.pixFmt != ""
+  let userFmt = video.pixFmt != AV_PIX_FMT_NONE
   if userFmt:
-    pix_fmt = av_get_pix_fmt(cstring(video.pixFmt))
-    if pix_fmt == AV_PIX_FMT_NONE:
-      error &"Unknown pixel format: {video.pixFmt}"
+    pix_fmt = video.pixFmt
 
   let pixFmts = codec.supportedPixFmts
+  var colorRange = video.colorRange
+  let twin = pix_fmt.limitedTwin
+  if twin != AV_PIX_FMT_NONE and userFmt:
+    warning &"j pix_fmts are deprecated. Set: -pix_fmt {twin} -color_range pc instead."
+  # A full-range format, asked for or the source's, can't hold another
+  # range: the plain format takes either, by its tag.
+  if twin != AV_PIX_FMT_NONE and (userFmt or colorRange != crSource):
+    if colorRange == crSource:
+      colorRange = crFull
+    var takesTwin = pixFmts == nil
+    if pixFmts != nil:
+      var i = 0
+      while pixFmts[i].cint != -1:
+        if pixFmts[i] == twin: takesTwin = true
+        i += 1
+    if takesTwin:
+      pix_fmt = twin
+    elif colorRange == crLimited:
+      error &"Encoder {codec.name} only takes full-range video"
+  # What every frame is converted to, or 0 to leave each as it comes.
+  let outRange = (case colorRange
+    of crSource: 0.cint
+    of crLimited: 1.cint
+    of crFull: 2.cint)
+
   var needValidFmt = true
   if pixFmts != nil:
     var i = 0
@@ -1345,7 +1382,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
   if needValidFmt:
     # A format the user asked for by name must not be silently swapped.
     if userFmt and pixFmts != nil:
-      error &"Encoder {codec.name} does not support pixel format: {video.pixFmt}"
+      error &"Encoder {codec.name} does not support pixel format: {$video.pixFmt}"
     if pixFmts != nil:
       let best = avcodec_find_best_pix_fmt_of_list(pixFmts, pix_fmt, 0, nil)
       pix_fmt = if best != AV_PIX_FMT_NONE: best else: AV_PIX_FMT_YUV420P
@@ -1375,7 +1412,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
 
   if video.gop >= 1:
     encoderCtx.gop_size = video.gop.cint
-  elif args.fragmented and not args.noFragmented:
+  elif opts.mux == muxFragmented:
     # frag_keyframe only cuts a fragment at a keyframe, so the default keyint
     # would hold back the first fragment for seconds of media.
     encoderCtx.gop_size = max(1, int(round(targetFps.float))).cint
@@ -1386,6 +1423,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
   if not pix_fmt.isRgb and encoderCtx.colorspace.int == 0: # AVCOL_SPC_RGB
     encoderCtx.colorspace = 2 # AVCOL_SPC_UNSPECIFIED
     encoderCtx.color_range = 0 # AVCOL_RANGE_UNSPECIFIED
+  if outRange != 0 and not pix_fmt.isRgb:
+    encoderCtx.color_range = outRange
 
   if encode:
     encoderCtx.open()
@@ -1428,14 +1467,27 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
       &"pix_fmt={$AVPixelFormat(frame.format)}:time_base={graphTb}:pixel_aspect=1/1"
 
   # Scaling has stable input/output geometry, so keep one libswscale
-  # context instead of sending every frame through a filter graph.
-  var scaleCtx: ptr SwsContext = nil
+  # context per step instead of sending every frame through a filter graph.
+  var scaleSteps: seq[tuple[w, h: int32, ctx: ptr SwsContext]] = @[]
   var padCtx: ptr SwsContext = nil # scaleWithPad's
   if needsScaling:
-    scaleCtx = sws_alloc_context()
-    if scaleCtx == nil:
-      error "Failed to allocate proxy scale sws context"
-    scaleCtx.setOpt("threads", 0)
+    var soFar = 1.0
+    for i, step in video.scales:
+      soFar *= step.factor
+      # Sized from the source, so rounding doesn't build up over the steps.
+      let (w, h) =
+        if i == video.scales.high: (targetWidth, targetHeight)
+        else: scaledVideoResolution(tl.res, soFar)
+      if (w.int64 + 128) * (h.int64 + 128) >= high(int32) div 8:
+        error &"A scale of {soFar} makes a {tl.res[0]}x{tl.res[1]} video " &
+          "larger than a frame can be"
+      let ctx = sws_alloc_context()
+      if ctx == nil:
+        error "Failed to allocate proxy scale sws context"
+      ctx.setOpt("threads", 0)
+      # A ScaleAlgo is named as swscale's flag for it is.
+      ctx.setOpt("sws_flags", $step.algo)
+      scaleSteps.add (w, h, ctx)
 
   # One sws context for the per-frame pixel format conversion. It is kept
   # even when the stream's format matches the output: a decoder may still
@@ -2472,10 +2524,14 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
     result = fxGraph.pull()
 
   proc scaleProxyFrame(f: ptr AVFrame): ptr AVFrame =
-    if scaleCtx == nil or f == nil or
-        (f.width == targetWidth and f.height == targetHeight):
+    if f == nil or (f.width == targetWidth and f.height == targetHeight):
       return f
-    f.reformat(AVPixelFormat(f.format), targetWidth, targetHeight, scaleCtx)
+    result = f
+    for step in scaleSteps:
+      let next = result.reformat(AVPixelFormat(result.format), step.w, step.h, step.ctx)
+      if next != result and result != f:
+        av_frame_free(addr result)
+      result = next
 
   proc finalizeFrame(f: ptr AVFrame; index, pts, dur: int64): ptr AVFrame =
     ## `f` as the encoder takes it, shown at `pts` for `dur` of the video's
@@ -2493,9 +2549,9 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
       if scaled != frame:
         av_frame_free(addr frame)
         frame = scaled
-    if args.videoHook != nil:
-      frame = args.videoHook(frame, args.videoHookData)
-    let reformatted = frame.reformat(pix_fmt, ctx = reformatCtx)
+    if opts.videoHook != nil:
+      frame = opts.videoHook(frame, opts.videoHookData)
+    let reformatted = frame.reformat(pix_fmt, ctx = reformatCtx, colorRange = outRange)
     if reformatted != nil and reformatted != frame:
       av_frame_free(addr frame)
       frame = reformatted
@@ -2591,7 +2647,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, timeline: ptr v3,
       for e in mattes.mitems:
         av_frame_free(addr e.matte)
       mattes.setLen(0)
-      sws_free_context(addr scaleCtx)
+      for step in scaleSteps.mitems:
+        sws_free_context(addr step.ctx)
       sws_free_context(addr padCtx)
       sws_free_context(addr reformatCtx)
       sws_free_context(addr zoomCtx)
