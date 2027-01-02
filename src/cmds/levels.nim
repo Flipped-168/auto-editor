@@ -157,9 +157,9 @@ proc computeLevels(job: var LevelsJob): tuple[data: seq[Unorm16], decodeErrors: 
   let chunkDuration: float64 = av_inv_q(tb)
 
   if not noCache:
-    let cacheData = readCache[Unorm16](job.input, tb, editMethod, job.cacheArgs)
+    var cacheData = readCache[Unorm16](job.input, tb, editMethod, job.cacheArgs)
     if cacheData.isSome:
-      return (cacheData.get(), 0)
+      return (move(cacheData.get()), 0)
 
   let errorsBefore = decodeErrors
   var data: seq[Unorm16]
@@ -189,6 +189,7 @@ proc computeLevels(job: var LevelsJob): tuple[data: seq[Unorm16], decodeErrors: 
       videoIndex: videoStream.index,
     )
     if job.m.kind == ekMotion:
+      processor.useVideoToolbox(videoStream)
       for u in processor.motionness(job.m.width.int32, job.m.blur.int32, job.rect):
         data.add u
     else:

@@ -113,9 +113,20 @@ type
     saLanczos = "lanczos"
     saSpline = "spline"
   ColorRange* = enum
+    ## Named as FFmpeg names it, and numbered as its AVColorRange.
     crSource = "source" ## as the first video has it
     crLimited = "tv"
     crFull = "pc"
+  ColorSpace* = enum
+    ## The matrix between Y'CbCr and RGB, named as FFmpeg names it. Each but
+    ## the first is its AVColorSpace's number.
+    csSource = (-1, "source") ## as the first video has it
+    csBt709 = (1, "bt709")
+    csFcc = (4, "fcc")
+    csBt470bg = (5, "bt470bg")
+    csSmpte170m = (6, "smpte170m")
+    csSmpte240m = (7, "smpte240m")
+    csBt2020nc = (9, "bt2020nc")
   Scale* = object
     factor*: float64
     algo*: ScaleAlgo
@@ -125,6 +136,7 @@ type
     preset*: string = ""
     pixFmt*: AVPixelFormat = AV_PIX_FMT_NONE # none is the first video's
     colorRange*: ColorRange
+    colorSpace*: ColorSpace = csSource
     scales*: seq[Scale]
     frameRate*: AVRational = AVRational(num: 0, den: 0)
     bitrate*: int64 = -1
@@ -348,7 +360,7 @@ proc fatal*(msg: string) {.noreturn, raises: [].} =
     discard
   cExit(1)
 
-proc error*(msg: string) {.noreturn, raises: [AutoEditorError].} =
+proc error*(msg: sink string) {.noreturn, raises: [AutoEditorError].} =
   raise newException(AutoEditorError, msg)
 
 

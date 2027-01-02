@@ -129,10 +129,11 @@ proc dropUndecodableAudio*(tl: var v3, cache: MediaCache) =
               $avcodec_get_name(codecId)
     layer = kept
 
-proc makeMedia*(edit: EditOptions, opts: RenderOptions, inputVideo: VideoSettings,
+proc makeMedia*(edit: EditOptions, opts: RenderOptions,
+    video: sink VideoSettings,
     audio: AudioSettings,
     tl: var v3, outputPath: string, rules: Rules, bar: Bar, cache: MediaCache) =
-  var video = inputVideo
+  var video = video
   # Before bakeTransitions: output streams are created from `tl` and their
   # frames come from the baked copy, so both must see the same audio layers.
   tl.dropUndecodableAudio(cache)
@@ -147,7 +148,7 @@ proc makeMedia*(edit: EditOptions, opts: RenderOptions, inputVideo: VideoSetting
   let renderVideo = includeVideo and renderTl.hasBaseVideo
   if renderVideo:
     # Of the caller's settings: a shrink below leaves a scale of its own.
-    let scaleAsked = inputVideo.scales.len > 0
+    let scaleAsked = video.scales.len > 0
     template limitTo(limit: SizeLimit, what, source: string) =
       let (width, height) = scaledVideoResolution(renderTl.res, video.scaleFactor)
       if not fits(width, height, limit):
@@ -331,7 +332,7 @@ proc makeMedia*(edit: EditOptions, opts: RenderOptions, inputVideo: VideoSetting
     for i in 0..<tl.s.len:
       if tl.s[i].len > 0:
         let firstClip = tl.s[i][0]
-        let sourcePath = firstClip.src[]
+        let sourcePath {.cursor.} = firstClip.src[]
         let streamIdx = firstClip.stream
 
         var srcContainer: InputContainer

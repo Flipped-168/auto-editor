@@ -48,7 +48,7 @@ func warpedProducerId(k: Kdenlive, w, channel: int): string =
 
 proc tcf(k: Kdenlive, f: int64): string {.inline.} = toTimecode(f.float / k.tb.float, standard)
 
-proc element(tag: string, attrs: openArray[(string, string)]): XmlNode =
+proc element(tag: sink string, attrs: openArray[(string, string)]): XmlNode =
   result = newElement(tag)
   result.attrs = attrs.toXmlAttributes()
 
@@ -81,7 +81,7 @@ proc addWarpedProducers(k: var Kdenlive, tl: v3, clips: seq[Clip],
   for w, clipIdx in warpedClips:
     for i in 0 ..< k.nch:
       let clip = clips[clipIdx]
-      let path = $clip.src[]
+      let path {.cursor.} = clip.src[]
 
       # All of a clip's speeds multiply, as its length and offset reckon;
       # the last says whether pitch is kept, as in the Shotcut export.
@@ -263,12 +263,12 @@ proc placeClips(k: var Kdenlive, tl: v3, c: int, base, clips: seq[Clip],
   ## transition in the track's tractor composites the overlap. Start/end-aligned
   ## dissolves become fade filters on the entry.
   let isAudio = c < k.aChannels
-  var chTransitions: seq[Transition]
+  var given {.cursor.}: seq[Transition]
   if isAudio:
-    if tl.at.len > 0: chTransitions = tl.at[0]
+    if tl.at.len > 0: given = tl.at[0]
   else:
-    if tl.vt.len > 0: chTransitions = tl.vt[0]
-  chTransitions = sourcedTransitions(base, chTransitions)
+    if tl.vt.len > 0: given = tl.vt[0]
+  let chTransitions = sourcedTransitions(base, given)
   let chPlan = transitionPlan(clips, chTransitions)
   var parity = 0
   var cursors: array[2, int64]
@@ -282,7 +282,7 @@ proc placeClips(k: var Kdenlive, tl: v3, c: int, base, clips: seq[Clip],
     if hold and isAudio: continue
     let held = clip.offset
     if hold: clip.offset = 0
-    let path = $clip.src[]
+    let path {.cursor.} = clip.src[]
     let `in` = k.tcf(clip.offset)
     let `out` = k.tcf(clip.offset + clip.dur - 1)
 
@@ -431,11 +431,13 @@ proc kdenliveWrite*(output: string, tl: v3, probes: Probes) =
   k.addBlackProducer()
 
   # A clip without a source file is left as a blank, so the background shows.
-  let base = if tl.v.len > 0: tl.v[0] elif tl.a.len > 0: tl.a[0] else: @[]
+  var base {.cursor.}: seq[Clip]
+  if tl.v.len > 0: base = tl.v[0]
+  elif tl.a.len > 0: base = tl.a[0]
   let clips = base.filterIt(it.src != nil)
 
   for clip in clips:
-    let p = $clip.src[]
+    let p {.cursor.} = clip.src[]
     if p notin k.uniquePaths:
       k.uniquePaths.add(p)
   for i, path in k.uniquePaths:

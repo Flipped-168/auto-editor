@@ -1,6 +1,6 @@
 import std/[json, sequtils]
 import ../[action, ffmpeg, log, timeline]
-import ../lib/[lang, paths]
+import ../lib/[jsonwriter, lang]
 import ../util/color
 
 func effectGroupStrs(actions: Actions): seq[string] {.raises: [].} =
@@ -144,7 +144,7 @@ proc exportJsonTl*(tlV3: v3, `export`: ExportKind, output: string) =
     elif tlV3.hasBaseAudio and tlV3.a[0][0].src != nil:
       source = tlV3.a[0][0].src[]
 
-    let clips2 = tlV3.clips2
+    let clips2 {.cursor.} = tlV3.clips2
     let tb = tlV3.tb
     if `export` == exV2:
       tlJson = %v2(source: source, tb: tb, clips: clips2, effects: tlV3.effects)
@@ -153,8 +153,5 @@ proc exportJsonTl*(tlV3: v3, `export`: ExportKind, output: string) =
   else:
     tlJson = %tlV3
 
-  if output == "-":
-    echo pretty(tlJson)
-  else:
-    try: writeWhole(output, pretty(tlJson))
-    except IOError: error "Cannot write to: " & output
+  try: writeJson(output, tlJson)
+  except IOError: error "Cannot write to: " & output
